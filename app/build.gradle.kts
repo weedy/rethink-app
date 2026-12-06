@@ -39,6 +39,8 @@ val isIzzyBuild = providers.gradleProperty("izzyondroid")
     .orNull?.toBoolean() ?: false
 val isWebsiteDegoogled = isIzzyBuild ||
     (providers.gradleProperty("websiteDegoogled").orNull?.toBoolean() ?: false)
+val sideBySideDebug: Boolean = providers.gradleProperty("sideBySideDebug")
+    .orNull.equals("true", ignoreCase = true)
 
 // file-level so the reflective lookup stays outside the buildTypes scope
 fun findMethodByName(receiver: Any, name: String): Method? =
@@ -220,6 +222,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (sideBySideDebug) {
+                applicationIdSuffix = ".debug"
+                resValue("string", "app_name", "Rethink(dbg)")
+            }
+        }
         release {
             // AGP 9.3 DSL: enables both code and resource optimization and
             // includes the default Android keep rules (equivalent to
@@ -448,11 +456,24 @@ val download = configurations.create("download") {
     isTransitive = false
 }
 
-val firestackRepo = project.findProperty("firestackRepo")?.toString() ?: "github"
-val firestackCommit = project.findProperty("firestackCommit")?.toString() ?: "main"
+val firestackRepo = providers.gradleProperty("firestackRepo").orNull ?: "github"
+val firestackCommit = providers.gradleProperty("firestackCommit").orNull ?: "main"
 
-fun firestackDependency(): String {
+fun firestackDependency(): Any {
     return when (firestackRepo) {
+        "local" -> {
+            val aarPath = providers.gradleProperty("firestackLocalAar")
+                .orNull?.takeIf { it.isNotBlank() }
+                ?: "../firestack/build/intra/tun2socks-debug.aar"
+            val aarFile = rootProject.file(aarPath)
+            if (!aarFile.isFile || aarFile.length() == 0L) {
+                throw GradleException(
+                    "Local firestack AAR not found or empty at '${aarFile.absolutePath}'. " +
+                        "Build firestack first or pass -PfirestackLocalAar=<path>."
+                )
+            }
+            files(aarFile)
+        }
         "jitpack" -> "com.github.celzero:firestack:$firestackCommit@aar"
         "github" -> "com.github.celzero:firestack:$firestackCommit@aar"
         "ossrh" -> "com.celzero:firestack:$firestackCommit@aar"
