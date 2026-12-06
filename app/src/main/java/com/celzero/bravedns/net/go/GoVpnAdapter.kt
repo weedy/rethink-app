@@ -198,8 +198,9 @@ class GoVpnAdapter : KoinComponent {
         ifaceAddresses: String,
         mtu: Int,
         nwMtu: Int,
+        protos: Long,
         opts: TunnelOptions
-    ) : this(context, externalScope, ifaceAddresses, mtu, nwMtu, opts, { tunFd })
+    ) : this(context, externalScope, ifaceAddresses, mtu, nwMtu, protos, opts, { tunFd })
 
     constructor(
         context: Context,
@@ -207,6 +208,7 @@ class GoVpnAdapter : KoinComponent {
         ifaceAddresses: String,
         mtu: Int,
         nwMtu: Int,
+        protos: Long,
         opts: TunnelOptions,
         takeTunFd: () -> Long
     ) {
@@ -216,10 +218,11 @@ class GoVpnAdapter : KoinComponent {
         val tunFd = takeTunFd()
         Logger.i(LOG_TAG_VPN, "$TAG connect tunnel with new params")
         tunnel =
-            Intra.connect(
+            Intra.connectWithProto(
                 tunFd,
                 nwMtu.toLong(),
                 mtu.toLong(),
+                protos,
                 ifaceAddresses,
                 opts.fakeDns,
                 defaultDns,
