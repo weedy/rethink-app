@@ -3984,7 +3984,7 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
                     val ifaceAddresses = getAddresses()
                     GoVpnAdapter.setLogLevel(persistentState.goLoggerLevel.toInt(), includeFileTrace = persistentState.includeFileTrace)
                     Logger.i(LOG_TAG_VPN, "vpn-adapter doesn't exists, create one, tunFd: ${tunFd.fd}, lockdown: $lockdown, protos: $protos, ifaddr: $ifaceAddresses, opts: $opts, mtu: $mtu, nwMtu: $nwMtu")
-                    vpnAdapter = GoVpnAdapter(ctx, vpnScope, ifaceAddresses, mtu, nwMtu, opts, takeFd) // may throw
+                    vpnAdapter = GoVpnAdapter(ctx, vpnScope, ifaceAddresses, mtu, nwMtu, protos, opts, takeFd) // may throw
                     vpnAdapter?.setOnRemoteServicesDiscardedListener { discardedKeys ->
                         onRemoteServicesDiscarded(discardedKeys)
                     }
