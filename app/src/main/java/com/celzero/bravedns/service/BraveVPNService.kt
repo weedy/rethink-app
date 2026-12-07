@@ -4181,7 +4181,8 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         pid: String,
         network: String,
         sipport: String,
-        dipport: String
+        dipport: String,
+        extra: String
     ): Tab {
         // no-op
         return Tab()
