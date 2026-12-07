@@ -24,6 +24,7 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.os.Process
 import android.os.SystemClock.elapsedRealtime
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.celzero.bravedns.R
@@ -66,6 +67,7 @@ import com.google.common.cache.CacheBuilder
 import com.google.common.cache.RemovalCause
 import com.google.common.cache.RemovalNotification
 import inet.ipaddr.HostName
+import inet.ipaddr.IPAddressString
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -729,59 +731,73 @@ object TunFlowManager : KoinComponent {
      * Parses an endpoint string into a host (IP address or hostname) and port.
      *
      * Supports the following endpoint formats:
-     * - Bracketed IPv6 with port: `[2001:db8::1]:443`
-     * - Unbracketed IPv6 with port: `2001:db8::1:443`
+     * - Bracketed IPv6 with optional port: `[2001:db8::1]:443`, `[2001:db8::1]`
+     * - Unbracketed IPv6 without port (RFC 3986 / RFC 5952): `2001:db8::1`, `2001:db8::1:443`
+     * - Unambiguous unbracketed IPv6 with port (when not a valid bare IPv6): `2001:db8:1:2:3:4:5:6:443`, `2001:db8::1:54321`
      * - IPv4 with port: `10.0.0.1:53`
      * - Hostname with port: `example.com:443`
-     * - Plain IPv4, IPv6, or hostname without a port.
+     * - Plain IPv4 or hostname without a port.
      *
-     * For unbracketed IPv6 addresses, the last segment is treated as the port only
-     * if it is numeric and the preceding portion resembles an IPv6 address.
+     * Any valid bare unbracketed IPv6 address is never split into host + port. For unbracketed
+     * strings with multiple colons that are not valid bare IPv6 addresses, the last segment is
+     * treated as a port only if it is in `0..65535` and the preceding portion is a valid IPv6 address.
      *
-     * Returns an empty host and `0` for null or blank input. If no valid port is
+     * Returns an empty host and `0` for null or blank input. If no valid port in `0..65535` is
      * present, the returned port is `0`.
      */
-    private fun parseIpAndPort(endpoint: String?): Pair<String, Int> {
+    @VisibleForTesting
+    internal fun parseIpAndPort(endpoint: String?): Pair<String, Int> {
         if (endpoint.isNullOrBlank()) return "" to 0
 
         val trimmed = endpoint.trim()
 
-        // handle bracketed IPv6: [2001:db8::1]:443
-        if (trimmed.startsWith("[") && trimmed.contains("]")) {
+        // handle bracketed IPv6: [2001:db8::1]:443 or [2001:db8::1]
+        if (trimmed.startsWith("[")) {
             val endBracket = trimmed.indexOf(']')
-            val ipPart = trimmed.substring(1, endBracket)
-            val portPart = trimmed.substring(endBracket + 1).removePrefix(":")
-            val port = portPart.toIntOrNull() ?: 0
-            return ipPart to port
-        }
-
-        // handle unbracketed IPv6 with port, e.g. 2001:db8::1:443
-        // we assume the last colon separates port, but IPv6 can contain many colons.
-        // so, only treat the last part as port if it's numeric.
-        val lastColonIndex = trimmed.lastIndexOf(':')
-        if (lastColonIndex > 0) {
-            val potentialPort = trimmed.substring(lastColonIndex + 1)
-            if (potentialPort.toIntOrNull() != null) {
-                val ipPart = trimmed.substring(0, lastColonIndex)
-                // avoid cutting an IPv6 without port (like 2001:db8::1)
-                val colonCount = ipPart.count { it == ':' }
-                val ip = if (colonCount >= 2) ipPart else trimmed
-                val port = if (colonCount >= 2) potentialPort.toIntOrNull() ?: 0 else 0
-                if (colonCount >= 2) return ip to port
+            if (endBracket > 0) {
+                val ipPart = trimmed.substring(1, endBracket)
+                val remainder = trimmed.substring(endBracket + 1)
+                val port = if (remainder.startsWith(":")) {
+                    remainder.substring(1).toIntOrNull()?.takeIf { it in 0..65535 } ?: 0
+                } else {
+                    0
+                }
+                return ipPart to port
             }
         }
 
-        // handle IPv4 or hostname with port, e.g. 10.0.0.1:53
-        val parts = trimmed.split(":")
-        if (parts.size == 2 && parts[1].toIntOrNull() != null) {
-            return parts[0] to (parts[1].toIntOrNull() ?: 0)
+        val firstColon = trimmed.indexOf(':')
+        // fast-path: plain IPv4 or hostname without port
+        if (firstColon == -1) return trimmed to 0
+
+        val lastColon = trimmed.lastIndexOf(':')
+        // fast-path: IPv4:port or hostname:port (single colon)
+        if (firstColon == lastColon && firstColon > 0) {
+            val port = trimmed.substring(lastColon + 1).toIntOrNull()?.takeIf { it in 0..65535 }
+            return if (port != null) {
+                trimmed.substring(0, lastColon) to port
+            } else {
+                trimmed to 0
+            }
         }
 
-        // use hostName parser for complex cases
+        // multiple colons: unbracketed IPv6
+        if (firstColon != lastColon) {
+            // per RFC 3986 / RFC 5952, any valid bare unbracketed IPv6 must not be split
+            if (IPAddressString(trimmed).isIPv6) return trimmed to 0
+
+            val potentialPort = trimmed.substring(lastColon + 1).toIntOrNull()?.takeIf { it in 0..65535 }
+            val ipPart = trimmed.substring(0, lastColon)
+            if (potentialPort != null && IPAddressString(ipPart).isIPv6) {
+                return ipPart to potentialPort
+            }
+        }
+
+        // fallback to HostName parser for complex cases
         return try {
             val host = HostName(trimmed)
             val ip = host.asAddress()?.toString() ?: trimmed
-            val port = host.port ?: 0
+            val port = host.port?.takeIf { it in 0..65535 } ?: 0
             ip to port
         } catch (_: Exception) {
             trimmed to 0
@@ -819,59 +835,39 @@ object TunFlowManager : KoinComponent {
         return KnownPorts.isDoT(port)
     }
 
-    private fun isVpnDns(ip: String): Boolean {
+    private fun canonicalizeDnsIp(raw: String): String {
+        val clean = raw.split("/").firstOrNull()?.trim().orEmpty()
+        if (clean.isEmpty()) return ""
+        val host = HostName(clean)
+        return host.asAddress()?.toCanonicalString() ?: host.toString()
+    }
+
+    @VisibleForTesting
+    internal fun isVpnDns(ip: String): Boolean {
+        val normalizedIp = canonicalizeDnsIp(ip)
+        if (normalizedIp.isEmpty()) return false
         val isCustomLanIp = persistentState.customLanIpMode
         if (isCustomLanIp) {
-            val customDnsIp4 = persistentState.customLanDnsIpv4
-            val customDnsIp6 = persistentState.customLanDnsIpv6
-            val ipv4Parts = customDnsIp4.split("/").firstOrNull() ?: ""
-            val ipv6Parts = customDnsIp6.split("/").firstOrNull() ?: ""
-            val ipv4 = HostName(ipv4Parts).toString()
-            val ipv6 = HostName(ipv6Parts).toString()
+            val ipv4 = canonicalizeDnsIp(persistentState.customLanDnsIpv4)
+            val ipv6 = canonicalizeDnsIp(persistentState.customLanDnsIpv6)
+            val matchesV4 = ipv4.isNotEmpty() && normalizedIp == ipv4
+            val matchesV6 = ipv6.isNotEmpty() && normalizedIp == ipv6
             return when (persistentState.internetProtocolType) {
-                InternetProtocol.IPv4.id -> {
-                    ip == ipv4
-                }
-
-                InternetProtocol.IPv6.id -> {
-                    false
-                }
-
-                InternetProtocol.IPv46.id -> {
-                    ip == ipv4 || ip == ipv6
-                }
-
-                InternetProtocol.ALWAYSv46.id -> {
-                    ip == ipv4 || ip == ipv6
-                }
-
-                else -> {
-                    ip == ipv4
-                }
+                InternetProtocol.IPv4.id -> matchesV4
+                InternetProtocol.IPv6.id -> matchesV6
+                InternetProtocol.IPv46.id -> matchesV4 || matchesV6
+                InternetProtocol.ALWAYSv46.id -> matchesV4 || matchesV6
+                else -> matchesV4
             }
         } else {
-            val fakeDnsIpv4: String = LanIp.DNS.make(IPV4_TEMPLATE)
-            val fakeDnsIpv6: String = LanIp.DNS.make(IPV6_TEMPLATE)
+            val fakeDnsIpv4 = canonicalizeDnsIp(LanIp.DNS.make(IPV4_TEMPLATE))
+            val fakeDnsIpv6 = canonicalizeDnsIp(LanIp.DNS.make(IPV6_TEMPLATE))
             return when (persistentState.internetProtocolType) {
-                InternetProtocol.IPv4.id -> {
-                    ip == fakeDnsIpv4
-                }
-
-                InternetProtocol.IPv6.id -> {
-                    ip == fakeDnsIpv6
-                }
-
-                InternetProtocol.IPv46.id -> {
-                    ip == fakeDnsIpv4 || ip == fakeDnsIpv6
-                }
-
-                InternetProtocol.ALWAYSv46.id -> {
-                    ip == fakeDnsIpv4 || ip == fakeDnsIpv6
-                }
-
-                else -> {
-                    ip == fakeDnsIpv4
-                }
+                InternetProtocol.IPv4.id -> normalizedIp == fakeDnsIpv4
+                InternetProtocol.IPv6.id -> normalizedIp == fakeDnsIpv6
+                InternetProtocol.IPv46.id -> normalizedIp == fakeDnsIpv4 || normalizedIp == fakeDnsIpv6
+                InternetProtocol.ALWAYSv46.id -> normalizedIp == fakeDnsIpv4 || normalizedIp == fakeDnsIpv6
+                else -> normalizedIp == fakeDnsIpv4
             }
         }
     }
