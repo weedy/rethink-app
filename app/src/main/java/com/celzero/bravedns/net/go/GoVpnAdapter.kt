@@ -138,16 +138,18 @@ class GoVpnAdapter : KoinComponent {
         ifaceAddresses: String,
         mtu: Int,
         nwMtu: Int,
+        protos: Long,
         opts: TunnelOptions) {
         this.context = context
         this.externalScope = externalScope
         val defaultDns = newDefaultTransport(appConfig.getDefaultDns())
         Logger.i(LOG_TAG_VPN, "$TAG connect tunnel with new params")
         tunnel =
-            Intra.connect(
+            Intra.connectWithProto(
                 tunFd,
                 nwMtu.toLong(),
                 mtu.toLong(),
+                protos,
                 ifaceAddresses,
                 opts.fakeDns,
                 defaultDns,
@@ -1218,6 +1220,24 @@ class GoVpnAdapter : KoinComponent {
         }
     }
 
+    suspend fun removeOrbotAndHttpProxies() {
+        if (!tunnel.isConnected) {
+            Logger.w(LOG_TAG_VPN, "$TAG no tunnel, skip remove orbot and http proxies")
+            return
+        }
+        for (id in listOf(ProxyManager.ID_ORBOT_BASE, ProxyManager.ID_HTTP_BASE)) {
+            try {
+                getProxies()?.removeProxy(id)
+                // the proxy is no longer in the tunnel, do not re-add it
+                GlobalProxyHandler.untrack(id)
+                logEvent(Severity.LOW, "remove proxy", "removed proxy with id: $id")
+                Logger.i(LOG_TAG_VPN, "$TAG removed proxy with id: $id")
+            } catch (e: Exception) {
+                Logger.e(LOG_TAG_VPN, "$TAG err removing proxy($id): ${e.message}", e)
+            }
+        }
+    }
+
     suspend fun getProxyStatusById(id: String): Pair<Int?, String> {
         return try {
             if (id == Backend.RpnWin || id.startsWith(Backend.RpnWin)) {
@@ -2009,15 +2029,6 @@ class GoVpnAdapter : KoinComponent {
         }
     }
 
-    suspend fun dupTunfd(dup: Boolean) {
-        try {
-            val res = Settings.dupTunFd(dup)
-            Logger.i(LOG_TAG_VPN, "$TAG dup tunnel fd: $res, $dup")
-        } catch (e: Exception) {
-            Logger.e(LOG_TAG_VPN, "$TAG err dup tunnel fd: ${e.message}", e)
-        }
-    }
-
     private fun newDefaultTransport(url: String): DefaultDNS? {
         val fallbackDns = getDefaultFallbackDns()
         try {
@@ -2538,6 +2549,15 @@ class GoVpnAdapter : KoinComponent {
             Intra.logLevel(goLogLevel, consoleLogLevel, depth)
             //Intra.logLevel(goLogLevel, consoleLogLevel)
             Logger.i(LOG_TAG_VPN, "$TAG set go-log level: $l1, $l2, $depth")
+        }
+
+        fun dupTunfd(dup: Boolean) {
+            try {
+                val res = Settings.dupTunFd(dup)
+                Logger.i(LOG_TAG_VPN, "$TAG dup tunnel fd: $res, $dup")
+            } catch (e: Exception) {
+                Logger.e(LOG_TAG_VPN, "$TAG err dup tunnel fd: ${e.message}", e)
+            }
         }
 
         suspend fun printStack(): String {
