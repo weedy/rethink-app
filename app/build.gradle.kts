@@ -282,6 +282,10 @@ android {
             }
             buildConfigField("boolean", "ENABLE_FLIGHT_RECORDER", "true")
             signingConfig = signingConfigs.getByName("debug")
+            if (sideBySideDebug) {
+                applicationIdSuffix = ".debug"
+                resValue("string", "app_name", "Rethink(dbg)")
+            }
             ndk {
                 debugSymbolLevel = "SYMBOL_TABLE"
                 abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
