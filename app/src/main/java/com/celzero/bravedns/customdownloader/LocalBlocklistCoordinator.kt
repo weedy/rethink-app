@@ -31,6 +31,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.celzero.bravedns.R
 import com.celzero.bravedns.RethinkDnsApplication.Companion.DEBUG
+import com.celzero.bravedns.backup.BackupHelper
 import com.celzero.bravedns.customdownloader.RetrofitManager.Companion.getBlocklistBaseBuilder
 import com.celzero.bravedns.data.AppConfig
 import com.celzero.bravedns.download.BlocklistDownloadHelper
@@ -120,7 +121,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
                 return Result.failure()
             }
 
-            return when (processDownload(timestamp)) {
+            return when (processDownload(timestamp, enableOnSuccess)) {
                 false -> {
                     if (isDownloadCancelled()) {
                         Logger.i(LOG_TAG_DOWNLOAD, "Local blocklist download cancelled")
@@ -131,9 +132,9 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
                     Result.failure()
                 }
                 true -> {
-                    // update the download related persistence status on download success
-                    Logger.i(LOG_TAG_DOWNLOAD, "Local blocklist download success, updating ts: $timestamp")
-                    updatePersistenceOnCopySuccess(timestamp, enableOnSuccess)
+                    // Persistence was already committed atomically inside readJson()'s
+                    // blocklist write-exclusion lock.
+                    Logger.i(LOG_TAG_DOWNLOAD, "Local blocklist download success, ts: $timestamp")
                     RethinkBlocklistManager.reconcileLocalBlocklistState(persistentState)
                     Result.success()
                 }
@@ -156,7 +157,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
         return Result.failure()
     }
 
-    private suspend fun processDownload(timestamp: Long): Boolean {
+    private suspend fun processDownload(timestamp: Long, enableOnSuccess: Boolean): Boolean {
         // create a temp folder to download, format (timestamp ==> -timestamp)
         val file = makeTempDownloadDir(timestamp)
 
@@ -247,7 +248,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
 
         if (isDownloadCancelled()) return false
 
-        val result = updateTagsToDb(timestamp)
+        val result = updateTagsToDb(timestamp, enableOnSuccess)
         if (!result) {
             val msg = context.getString(R.string.download_err_internal)
             Logger.e(LOG_TAG_DOWNLOAD, "Database update failed")
@@ -484,13 +485,20 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
         return false
     }
 
-    private suspend fun updateTagsToDb(timestamp: Long): Boolean {
-        // write the file tag json file into database
+    private suspend fun updateTagsToDb(timestamp: Long, enableOnSuccess: Boolean): Boolean {
+        // write the file tag json file into database and commit persistence prefs under the same
+        // restore write-exclusion lock so a concurrent restore swap cannot be overwritten
         return RethinkBlocklistManager.readJson(
             context,
             RethinkBlocklistManager.DownloadType.LOCAL,
             timestamp
-        )
+        ) {
+            val pendingEnable = persistentState.pendingEnableLocalBlocklistOnDownload
+            updatePersistenceOnCopySuccess(timestamp, enableOnSuccess || pendingEnable)
+            if (pendingEnable) {
+                persistentState.pendingEnableLocalBlocklistOnDownload = false
+            }
+        }
     }
 
     private fun getBuilder(context: Context): NotificationCompat.Builder {
@@ -635,6 +643,13 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
 
     private fun clear(timestamp: Long) {
         downloadStatuses.clear()
+        if (
+            persistentState.pendingEnableLocalBlocklistOnDownload &&
+            !BackupHelper.isRestoreDbSwapInProgress &&
+            !BackupHelper.isRestoreRestartPending
+        ) {
+            persistentState.pendingEnableLocalBlocklistOnDownload = false
+        }
         // deleteBlocklistResidue() is a no-op when localBlocklistTimestamp is still
         // INIT_TIME_MS (ie, no download has ever succeeded). That guard would otherwise
         // leave this attempt's own temp dir (tempDownloadBasePath, "-timestamp") behind

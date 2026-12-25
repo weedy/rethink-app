@@ -369,7 +369,9 @@ class LocalBlocklistsBottomSheet : BaseBottomSheetDialogFragment() {
     private fun proceedWithDownload(isRedownload: Boolean, forceInApp: Boolean = false) {
         ui {
             // a download is already in flight; do not enqueue a duplicate, just track it
+            // and preserve the user's intent to enable local blocklists on completion.
             if (isLocalDownloadActive()) {
+                persistentState.pendingEnableLocalBlocklistOnDownload = true
                 registerWorkObserversOnce()
                 onDownloadProgress()
                 return@ui

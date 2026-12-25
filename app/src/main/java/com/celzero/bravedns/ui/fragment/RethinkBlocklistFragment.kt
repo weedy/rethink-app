@@ -123,6 +123,20 @@ class RethinkBlocklistFragment :
 
     companion object {
         fun newInstance() = RethinkBlocklistFragment()
+
+        internal fun applyUnavailableStringRes(isLocal: Boolean): Int {
+            return if (isLocal) {
+                R.string.local_blocklist_apply_unavailable
+            } else {
+                R.string.remote_blocklist_apply_unavailable
+            }
+        }
+
+        internal fun shouldReconfigureOnDownloadSuccess(
+            viewModel: RethinkBlocklistViewModel
+        ): Boolean {
+            return !viewModel.isStampChanged()
+        }
     }
 
     private fun readBlocklistArgs(): Triple<RethinkBlocklistManager.RethinkBlocklistType, String, String> {
@@ -374,7 +388,7 @@ class RethinkBlocklistFragment :
                     } else {
                         showToastUiCentered(
                             requireContext(),
-                            getString(R.string.local_blocklist_apply_unavailable),
+                            getString(applyUnavailableStringRes(viewModel.isLocal())),
                             Toast.LENGTH_LONG
                         )
                     }
@@ -570,7 +584,7 @@ class RethinkBlocklistFragment :
                     } else {
                         showToastUiCentered(
                             requireContext(),
-                            getString(R.string.local_blocklist_apply_unavailable),
+                            getString(applyUnavailableStringRes(viewModel.isLocal())),
                             Toast.LENGTH_LONG
                         )
                     }
@@ -747,10 +761,12 @@ class RethinkBlocklistFragment :
                 RethinkBlocklistManager.reconcileLocalBlocklistState(persistentState)
             }
             uiCtx {
-                viewModel.reconfigure(type, remoteName, remoteUrl)
+                if (shouldReconfigureOnDownloadSuccess(viewModel)) {
+                    viewModel.reconfigure(type, remoteName, remoteUrl)
+                    selectTab(false)
+                }
                 appDownloadManager.resetDownloadState(downloadType())
                 // hasBlocklist() is triggered by resetDownloadState -> Idle
-                selectTab(false)
                 showToastUiCentered(
                     requireContext(),
                     getString(R.string.download_update_dialog_message_success),

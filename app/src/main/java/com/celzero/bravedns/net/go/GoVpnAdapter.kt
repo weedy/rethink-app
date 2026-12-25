@@ -2925,6 +2925,14 @@ class GoVpnAdapter : KoinComponent {
             localRdns?.stamp = stamp
             Logger.i(LOG_TAG_VPN, "$TAG local blocklist dns object is set with stamp: $stamp")
             if (localRdns != null) {
+                if (
+                    !RethinkBlocklistManager.pendingLocalBlocklistReconcile &&
+                    persistentState.blocklistEnabled &&
+                    stamp.isEmpty() &&
+                    RethinkBlocklistManager.getSelectedFileTagsLocal().isNotEmpty()
+                ) {
+                    RethinkBlocklistManager.markPendingLocalBlocklistReconciliation()
+                }
                 RethinkBlocklistManager.replayPendingLocalBlocklistReconciliation(
                     persistentState,
                     localRdns

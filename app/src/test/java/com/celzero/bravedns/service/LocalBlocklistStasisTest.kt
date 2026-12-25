@@ -22,17 +22,23 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.celzero.bravedns.R
+import com.celzero.bravedns.backup.BackupHelper
 import com.celzero.bravedns.customdownloader.LocalBlocklistCoordinator
 import com.celzero.bravedns.data.AppConfig
 import com.celzero.bravedns.database.ConnectionTrackerRepository
+import com.celzero.bravedns.database.LocalBlocklistPacksMapRepository
+import com.celzero.bravedns.database.RethinkLocalFileTagRepository
 import com.celzero.bravedns.download.AppDownloadManager
 import com.celzero.bravedns.download.BlocklistDownloadHelper
 import com.celzero.bravedns.net.go.GoVpnAdapter
 import com.celzero.bravedns.service.RethinkBlocklistManager.DownloadType
 import com.celzero.bravedns.service.RethinkBlocklistManager.RethinkBlocklistType.LOCAL
+import com.celzero.bravedns.ui.HomeScreenActivity
+import com.celzero.bravedns.ui.fragment.RethinkBlocklistFragment
 import com.celzero.bravedns.util.Constants
 import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.viewmodel.RethinkBlocklistViewModel
+import com.celzero.firestack.backend.Backend
 import com.celzero.firestack.backend.DNSResolver
 import com.celzero.firestack.backend.RDNS
 import com.celzero.firestack.intra.Tunnel
@@ -47,6 +53,7 @@ import io.mockk.mockkObject
 import io.mockk.spyk
 import io.mockk.unmockkAll
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -59,6 +66,8 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -68,8 +77,10 @@ import org.objenesis.ObjenesisStd
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -98,6 +109,12 @@ class LocalBlocklistStasisTest {
         Dispatchers.resetMain()
         unmockkAll()
         clearAllMocks()
+        BackupHelper.isRestoreDbSwapInProgress = false
+        BackupHelper.isRestoreRestartPending = false
+        RethinkBlocklistManager::class.java.getDeclaredField("pendingLocalBlocklistReconcile").apply {
+            isAccessible = true
+            setBoolean(RethinkBlocklistManager, false)
+        }
     }
 
     private fun awaitCondition(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
@@ -373,9 +390,9 @@ class LocalBlocklistStasisTest {
             )
         } returns AppDownloadManager.DownloadManagerStatus.STARTED
 
-        val started = manager.autoDownloadLocalBlocklistIfMissing()
+        val result = manager.autoDownloadLocalBlocklistIfMissing()
 
-        assertTrue(started)
+        assertEquals(AppDownloadManager.AutoDownloadResult.STARTED, result)
         coVerify(exactly = 1) {
             manager.downloadLocalBlocklist(
                 Constants.INIT_TIME_MS,
@@ -384,6 +401,83 @@ class LocalBlocklistStasisTest {
                 enableOnSuccess = false
             )
         }
+    }
+
+    @Test
+    fun `AppDownloadManager autoDownloadLocalBlocklistIfMissing returns DEFERRED when backup active and FAILURE on download failure`() = runBlocking {
+        mockkObject(Utilities)
+        every { Utilities.isWebsiteFlavour() } returns true
+        every { Utilities.isFdroidFlavour() } returns false
+        every { Utilities.isPlayStoreFlavour() } returns false
+        every { Utilities.isTvFlavour() } returns false
+
+        every { persistentState.blocklistEnabled } returns true
+        every { persistentState.localBlocklistStamp } returns "1:saved"
+        every { persistentState.localBlocklistTimestamp } returns 1700000000000L
+
+        val manager = spyk(AppDownloadManager(context, persistentState))
+        BackupHelper.isRestoreDbSwapInProgress = true
+        try {
+            assertEquals(
+                AppDownloadManager.AutoDownloadResult.DEFERRED,
+                manager.autoDownloadLocalBlocklistIfMissing()
+            )
+        } finally {
+            BackupHelper.isRestoreDbSwapInProgress = false
+        }
+
+        coEvery {
+            manager.downloadLocalBlocklist(
+                Constants.INIT_TIME_MS,
+                isRedownload = true,
+                forceInApp = true,
+                enableOnSuccess = false
+            )
+        } returns AppDownloadManager.DownloadManagerStatus.FAILURE
+        assertEquals(
+            AppDownloadManager.AutoDownloadResult.FAILURE,
+            manager.autoDownloadLocalBlocklistIfMissing()
+        )
+    }
+
+    @Test
+    fun `AppDownloadManager downloadLocalBlocklist sets pendingEnableLocalBlocklistOnDownload when joining active local download`() = runBlocking {
+        mockkObject(Utilities)
+        every { Utilities.isWebsiteFlavour() } returns true
+        every { Utilities.isFdroidFlavour() } returns false
+        every { Utilities.isPlayStoreFlavour() } returns false
+        every { Utilities.isTvFlavour() } returns false
+
+        var pendingEnable = false
+        every { persistentState.pendingEnableLocalBlocklistOnDownload } answers { pendingEnable }
+        every { persistentState.pendingEnableLocalBlocklistOnDownload = any() } answers {
+            pendingEnable = firstArg()
+        }
+
+        val manager = spyk(AppDownloadManager(context, persistentState))
+        every { manager.isDownloadWorkActive(DownloadType.LOCAL) } returns true
+
+        assertEquals(
+            AppDownloadManager.DownloadManagerStatus.IN_PROGRESS,
+            manager.downloadLocalBlocklist(
+                Constants.INIT_TIME_MS,
+                isRedownload = true,
+                forceInApp = true,
+                enableOnSuccess = false
+            )
+        )
+        assertFalse(pendingEnable)
+
+        assertEquals(
+            AppDownloadManager.DownloadManagerStatus.IN_PROGRESS,
+            manager.downloadLocalBlocklist(
+                Constants.INIT_TIME_MS,
+                isRedownload = false,
+                forceInApp = true,
+                enableOnSuccess = true
+            )
+        )
+        assertTrue(pendingEnable)
     }
 
     @Test
@@ -515,6 +609,7 @@ class LocalBlocklistStasisTest {
         assertTrue(vm.applyStamp())
         verify(exactly = 1) { persistentState.blocklistEnabled = true }
         verify(exactly = 1) { persistentState.numberOfLocalBlocklists = 3 }
+        assertTrue(RethinkBlocklistManager.pendingLocalBlocklistReconcile)
 
         // Disabled state with a previous non-empty stamp must reject Apply while RDNS is null
         // so the older stamp cannot overwrite edited selections.
@@ -526,6 +621,30 @@ class LocalBlocklistStasisTest {
         awaitCondition { vmWithStamp.selectedFileTags.value == setOf(4) }
         assertFalse(vmWithStamp.applyStamp())
         verify(exactly = 0) { persistentState.localBlocklistStamp = "1:old" }
+    }
+
+    @Test
+    fun `RethinkBlocklistViewModel applyStamp returns false when getStamp returns empty for non-empty tags`() = runBlocking {
+        mockkObject(VpnController)
+        mockkObject(RethinkBlocklistManager)
+
+        val rdns = mockk<RDNS>(relaxed = true)
+        every { persistentState.blocklistEnabled } returns true
+        every { persistentState.localBlocklistStamp } returns "1:initial"
+        coEvery { VpnController.getRDNS(LOCAL) } returns rdns
+        coEvery { RethinkBlocklistManager.getSelectedFileTagsLocal() } returns listOf(1, 2)
+        coEvery { RethinkBlocklistManager.getTagsFromStamp("1:initial", LOCAL) } returns setOf(1, 2)
+        coEvery { RethinkBlocklistManager.getStamp(setOf(1, 2), LOCAL) } returns "1:initial"
+
+        val vm = RethinkBlocklistViewModel(persistentState, appConfig)
+        vm.configure(LOCAL, "", "")
+        awaitCondition { vm.selectedFileTags.value == setOf(1, 2) }
+        assertEquals("1:initial", vm.modifiedStamp)
+
+        // Simulate RDNS failing to encode mid-Apply while modifiedStamp still holds stale value
+        coEvery { RethinkBlocklistManager.getStamp(setOf(1, 2), LOCAL) } returns ""
+        assertFalse(vm.applyStamp())
+        verify(exactly = 0) { persistentState.localBlocklistStamp = any() }
     }
 
     @Test
@@ -666,13 +785,21 @@ class LocalBlocklistStasisTest {
             )
             assertTrue(RethinkBlocklistManager.pendingLocalBlocklistReconcile)
 
-            // Retry with a healthy RDNS clears the pending flag.
-            every { localRdns.stamp = any() } just Runs
-            RethinkBlocklistManager.replayPendingLocalBlocklistReconciliation(
-                persistentState,
-                localRdns
-            )
+            // Retry with a healthy RDNS through GoVpnAdapter.setRDNSLocal() applies the
+            // computed stamp and clears the pending flag.
+            val healthyRdns = mockk<RDNS>(relaxed = true)
+            every { healthyRdns.stampToFlags("1:computed") } returns "2,3"
+            val resolver = mockk<DNSResolver>(relaxed = true)
+            every { resolver.rdnsLocal } returns healthyRdns
+            val tunnel = mockk<Tunnel>(relaxed = true)
+            every { tunnel.isConnected } returns true
+            every { tunnel.resolver } returns resolver
+            val adapter = newGoVpnAdapter(tunnel)
+
+            adapter.setRDNSLocal()
+
             assertFalse(RethinkBlocklistManager.pendingLocalBlocklistReconcile)
+            verify(exactly = 1) { healthyRdns.stamp = "1:computed" }
         } finally {
             every { localRdns.stamp = any() } just Runs
             RethinkBlocklistManager.replayPendingLocalBlocklistReconciliation(
@@ -680,6 +807,209 @@ class LocalBlocklistStasisTest {
                 localRdns
             )
         }
+    }
+
+    @Test
+    fun `RethinkBlocklistManager readJson skips persistence commit when restore flag turns true before commit`() = runBlocking {
+        val ts = 1700000001234L
+        val dir = File(
+            Utilities.blocklistDownloadBasePath(
+                context,
+                Constants.LOCAL_BLOCKLIST_DOWNLOAD_FOLDER_NAME,
+                ts
+            )
+        )
+        dir.mkdirs()
+        File(dir, Constants.ONDEVICE_BLOCKLIST_FILE_TAG).writeText("{}")
+
+        val mockLocalRepo = mockk<RethinkLocalFileTagRepository>(relaxed = true)
+        val mockPacksRepo = mockk<LocalBlocklistPacksMapRepository>(relaxed = true)
+        coEvery { mockLocalRepo.getSelectedTags() } returns emptyList()
+        coEvery { mockPacksRepo.insertAll(any()) } answers {
+            BackupHelper.isRestoreDbSwapInProgress = true
+        }
+
+        val localRepoField = RethinkBlocklistManager::class.java
+            .getDeclaredField("localFileTagRepository\$delegate").apply { isAccessible = true }
+        val packsRepoField = RethinkBlocklistManager::class.java
+            .getDeclaredField("localBlocklistPacksMapRepository\$delegate").apply { isAccessible = true }
+        val stateField = RethinkBlocklistManager::class.java
+            .getDeclaredField("persistentState\$delegate").apply { isAccessible = true }
+
+        val origLocalRepo = localRepoField.get(RethinkBlocklistManager)
+        val origPacksRepo = packsRepoField.get(RethinkBlocklistManager)
+        val origState = stateField.get(RethinkBlocklistManager)
+
+        BackupHelper.isRestoreDbSwapInProgress = false
+        BackupHelper.isRestoreRestartPending = false
+        var committed = false
+        try {
+            localRepoField.set(RethinkBlocklistManager, lazy { mockLocalRepo })
+            packsRepoField.set(RethinkBlocklistManager, lazy { mockPacksRepo })
+            stateField.set(RethinkBlocklistManager, lazy { persistentState })
+
+            val ok = RethinkBlocklistManager.readJson(context, DownloadType.LOCAL, ts) {
+                committed = true
+                persistentState.localBlocklistTimestamp = ts
+            }
+
+            assertFalse(ok)
+            assertFalse(committed)
+            verify(exactly = 0) { persistentState.localBlocklistTimestamp = any() }
+        } finally {
+            BackupHelper.isRestoreDbSwapInProgress = false
+            BackupHelper.isRestoreRestartPending = false
+            localRepoField.set(RethinkBlocklistManager, origLocalRepo)
+            packsRepoField.set(RethinkBlocklistManager, origPacksRepo)
+            stateField.set(RethinkBlocklistManager, origState)
+            Utilities.deleteRecursive(dir)
+        }
+    }
+
+    @Test
+    fun `GoVpnAdapter setRDNSLocal reconstructs pending reconciliation when stamp empty and DB tags exist`() = runBlocking {
+        mockkObject(RethinkBlocklistManager)
+
+        var storedStamp = ""
+        every { persistentState.blocklistEnabled } returns true
+        every { persistentState.localBlocklistTimestamp } returns 1700000000000L
+        every { persistentState.localBlocklistStamp } answers { storedStamp }
+        every { persistentState.localBlocklistStamp = any() } answers { storedStamp = firstArg() }
+        coEvery { RethinkBlocklistManager.getSelectedFileTagsLocal() } returns listOf(2, 3)
+
+        val localRdns = mockk<RDNS>(relaxed = true)
+        every { localRdns.flagsToStamp("2,3", Backend.EB32) } returns "1:computed"
+        every { localRdns.stampToFlags("1:computed") } returns "2,3"
+        val resolver = mockk<DNSResolver>(relaxed = true)
+        every { resolver.rdnsLocal } returns localRdns
+        val tunnel = mockk<Tunnel>(relaxed = true)
+        every { tunnel.isConnected } returns true
+        every { tunnel.resolver } returns resolver
+
+        val adapter = newGoVpnAdapter(tunnel)
+        // Ensure in-memory flag is cleared (simulating process restart)
+        RethinkBlocklistManager::class.java.getDeclaredField("pendingLocalBlocklistReconcile").apply {
+            isAccessible = true
+            setBoolean(RethinkBlocklistManager, false)
+        }
+        assertFalse(RethinkBlocklistManager.pendingLocalBlocklistReconcile)
+
+        adapter.setRDNSLocal()
+
+        assertEquals("1:computed", storedStamp)
+        verify(exactly = 1) { persistentState.numberOfLocalBlocklists = 2 }
+        verify(exactly = 1) { localRdns.stamp = "1:computed" }
+        assertFalse(RethinkBlocklistManager.pendingLocalBlocklistReconcile)
+    }
+
+    @Test
+    fun `RethinkBlocklistManager reconcileLocalBlocklistState sets pending before checking RDNS and retains on encode failure`() = runBlocking {
+        mockkObject(VpnController)
+        mockkObject(RethinkBlocklistManager)
+
+        var pendingSeenDuringGetRdns = false
+        coEvery { VpnController.getRDNS(LOCAL) } coAnswers {
+            pendingSeenDuringGetRdns = RethinkBlocklistManager.pendingLocalBlocklistReconcile
+            null
+        }
+        RethinkBlocklistManager::class.java.getDeclaredField("pendingLocalBlocklistReconcile").apply {
+            isAccessible = true
+            setBoolean(RethinkBlocklistManager, false)
+        }
+
+        RethinkBlocklistManager.reconcileLocalBlocklistState(persistentState, reloadRdns = false)
+        assertTrue(pendingSeenDuringGetRdns)
+        assertTrue(RethinkBlocklistManager.pendingLocalBlocklistReconcile)
+
+        // When flagsToStamp throws for non-empty DB tags, pending must remain true until retry succeeds.
+        var storedStamp = ""
+        every { persistentState.localBlocklistStamp } answers { storedStamp }
+        every { persistentState.localBlocklistStamp = any() } answers { storedStamp = firstArg() }
+        coEvery { RethinkBlocklistManager.getSelectedFileTagsLocal() } returns listOf(2, 3)
+
+        val flakyRdns = mockk<RDNS>(relaxed = true)
+        every { flakyRdns.flagsToStamp("2,3", Backend.EB32) } throws RuntimeException("encode boom")
+        RethinkBlocklistManager.reconcileLocalBlocklistState(
+            persistentState,
+            reloadRdns = false,
+            localRdns = flakyRdns
+        )
+        assertTrue(RethinkBlocklistManager.pendingLocalBlocklistReconcile)
+
+        val healthyRdns = mockk<RDNS>(relaxed = true)
+        every { healthyRdns.flagsToStamp("2,3", Backend.EB32) } returns "1:computed"
+        RethinkBlocklistManager.replayPendingLocalBlocklistReconciliation(
+            persistentState,
+            healthyRdns
+        )
+        assertEquals("1:computed", storedStamp)
+        verify(exactly = 1) { healthyRdns.stamp = "1:computed" }
+        assertFalse(RethinkBlocklistManager.pendingLocalBlocklistReconcile)
+    }
+
+    @Test
+    fun `RethinkBlocklistFragment helpers select type-specific toast and preserve dirty selection on download success`() = runBlocking {
+        assertEquals(
+            R.string.local_blocklist_apply_unavailable,
+            RethinkBlocklistFragment.applyUnavailableStringRes(isLocal = true)
+        )
+        assertEquals(
+            R.string.remote_blocklist_apply_unavailable,
+            RethinkBlocklistFragment.applyUnavailableStringRes(isLocal = false)
+        )
+
+        mockkObject(VpnController)
+        mockkObject(RethinkBlocklistManager)
+        every { persistentState.localBlocklistStamp } returns "1:initial"
+        coEvery { VpnController.getRDNS(LOCAL) } returns null
+        coEvery { RethinkBlocklistManager.getSelectedFileTagsLocal() } returns listOf(1, 2)
+
+        val vm = RethinkBlocklistViewModel(persistentState, appConfig)
+        vm.configure(LOCAL, "", "")
+        awaitCondition { vm.selectedFileTags.value == setOf(1, 2) }
+        assertTrue(RethinkBlocklistFragment.shouldReconfigureOnDownloadSuccess(vm))
+
+        vm.updateSelectedFileTags(setOf(1, 2, 3))
+        awaitCondition { vm.selectedFileTags.value == setOf(1, 2, 3) }
+        assertFalse(RethinkBlocklistFragment.shouldReconfigureOnDownloadSuccess(vm))
+    }
+
+    @Test
+    fun `HomeScreenActivity tryLaunchPostRestoreRecovery enforces single-flight guard and releases after completion`() = runBlocking {
+        val started = CountDownLatch(1)
+        val release = CompletableDeferred<Unit>()
+        val executions = AtomicInteger(0)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val first = HomeScreenActivity.tryLaunchPostRestoreRecovery(scope, Dispatchers.IO) {
+            executions.incrementAndGet()
+            started.countDown()
+            release.await()
+        }
+        assertNotNull(first)
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+
+        val duplicate = HomeScreenActivity.tryLaunchPostRestoreRecovery(scope, Dispatchers.IO) {
+            executions.incrementAndGet()
+        }
+        assertNull(duplicate)
+        assertEquals(1, executions.get())
+
+        release.complete(Unit)
+        first?.join()
+
+        awaitCondition {
+            val next = HomeScreenActivity.tryLaunchPostRestoreRecovery(scope, Dispatchers.IO) {
+                executions.incrementAndGet()
+            }
+            if (next != null) {
+                runBlocking { next.join() }
+                true
+            } else {
+                false
+            }
+        }
+        assertEquals(2, executions.get())
     }
 
     @Test

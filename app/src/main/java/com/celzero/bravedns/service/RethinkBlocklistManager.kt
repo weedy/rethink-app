@@ -113,16 +113,25 @@ object RethinkBlocklistManager : KoinComponent {
 
     // read and parse the json file, either remote or local blocklist
     // returns the parsed FileTag list, on error return empty array list
-    suspend fun readJson(context: Context, type: DownloadType, timestamp: Long): Boolean {
+    suspend fun readJson(
+        context: Context,
+        type: DownloadType,
+        timestamp: Long,
+        onSuccessLocked: (() -> Unit)? = null
+    ): Boolean {
         // TODO: merge both the remote and local json parsing into one
         return if (type.isRemote()) {
             readRemoteJson(context, timestamp)
         } else {
-            readLocalJson(context, timestamp)
+            readLocalJson(context, timestamp, onSuccessLocked)
         }
     }
 
-    private suspend fun readLocalJson(context: Context, timestamp: Long): Boolean {
+    private suspend fun readLocalJson(
+        context: Context,
+        timestamp: Long,
+        onSuccessLocked: (() -> Unit)? = null
+    ): Boolean {
         val packsBlocklistMapping: Multimap<PacksMappingKey, Int> = HashMultimap.create()
         try {
             val dbFileTagLocal: MutableList<RethinkLocalFileTag> = mutableListOf()
@@ -193,6 +202,16 @@ object RethinkBlocklistManager : KoinComponent {
                         )
                     }
                 )
+                if (onSuccessLocked != null) {
+                    if (BackupHelper.isRestoreDbSwapInProgress || BackupHelper.isRestoreRestartPending) {
+                        Logger.w(
+                            LOG_TAG_DNS,
+                            "Skipping local blocklist persistence commit because restore became active"
+                        )
+                        return@runWithBlocklistWriteExclusion false
+                    }
+                    onSuccessLocked.invoke()
+                }
                 true
             }
             if (written != true) {
@@ -417,6 +436,10 @@ object RethinkBlocklistManager : KoinComponent {
     var pendingLocalBlocklistReconcile: Boolean = false
         private set
 
+    fun markPendingLocalBlocklistReconciliation() {
+        pendingLocalBlocklistReconcile = true
+    }
+
     /**
      * Replays a deferred local blocklist reconciliation once GoVpnAdapter has loaded local RDNS.
      * Passing [localRdns] avoids re-entering [VpnController.setRDNS] from inside setRDNSLocal().
@@ -439,18 +462,21 @@ object RethinkBlocklistManager : KoinComponent {
         reloadRdns: Boolean = true,
         localRdns: RDNS? = null
     ) {
+        // Publish pending before checking RDNS availability so a concurrent setRDNSLocal()
+        // cannot miss the deferred reconciliation if it finishes right before we read null.
+        pendingLocalBlocklistReconcile = true
         if (reloadRdns) {
             VpnController.setRDNS()
         }
         val rdns = localRdns ?: VpnController.getRDNS(RethinkBlocklistType.LOCAL)
         if (rdns == null) {
-            pendingLocalBlocklistReconcile = true
             Logger.w(LOG_TAG_DNS, "reconcileLocalBlocklistState: LOCAL RDNS unavailable; deferring")
             return
         }
 
         var needsRdnsReload = false
         var stampToApply: String? = null
+        var encodeFailed = false
         val ran = BackupHelper.runWithBlocklistWriteExclusion {
             val stamp = persistentState.localBlocklistStamp
             if (stamp.isNotEmpty()) {
@@ -501,6 +527,8 @@ object RethinkBlocklistManager : KoinComponent {
                         } else {
                             stampToApply = computedStamp
                         }
+                    } else {
+                        encodeFailed = true
                     }
                 }
             }
@@ -547,6 +575,12 @@ object RethinkBlocklistManager : KoinComponent {
                     e
                 )
             }
+        } else if (encodeFailed) {
+            pendingLocalBlocklistReconcile = true
+            Logger.w(
+                LOG_TAG_DNS,
+                "reconcileLocalBlocklistState: failed to encode stamp for selected tags; keeping pending"
+            )
         } else {
             pendingLocalBlocklistReconcile = false
         }

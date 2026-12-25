@@ -31,6 +31,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.VisibleForTesting
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.core.net.toUri
@@ -121,6 +122,7 @@ import androidx.compose.ui.platform.ComposeView
 import com.celzero.bravedns.ui.compose.ActivityFragmentContainer
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -136,6 +138,7 @@ import org.koin.android.ext.android.get
 import org.koin.android.ext.android.inject
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.milliseconds
 
 class HomeScreenActivity : BaseActivity() {
@@ -291,7 +294,13 @@ class HomeScreenActivity : BaseActivity() {
                         hasCheckedStasisAutoDownload = false
                         return@launch
                     }
-                    appDownloadManager.autoDownloadLocalBlocklistIfMissing()
+                    val autoResult = appDownloadManager.autoDownloadLocalBlocklistIfMissing()
+                    if (
+                        autoResult == AppDownloadManager.AutoDownloadResult.FAILURE ||
+                        autoResult == AppDownloadManager.AutoDownloadResult.DEFERRED
+                    ) {
+                        hasCheckedStasisAutoDownload = false
+                    }
                 } catch (e: CancellationException) {
                     hasCheckedStasisAutoDownload = false
                     throw e
@@ -412,11 +421,11 @@ class HomeScreenActivity : BaseActivity() {
         if (isPostRestorePendingOrRestart(currentIntent)) {
             currentIntent.removeExtra(INTENT_RESTART_APP)
             Logger.i(LOG_TAG_UI, "Restart from restore, so refreshing app database...")
-            hasCheckedStasisAutoDownload = true
             val appDb = get<AppDatabase>()
-            // Run on process-wide appScope so post-restore recovery completes even if
-            // the activity closes before the queued IO coroutine starts.
-            appScope.launch(Dispatchers.IO) {
+            // Run on process-wide appScope under a single-flight guard so activity
+            // recreation before PREF_PENDING_POST_RESTORE clears cannot overlap readJson(REMOTE).
+            val launched = tryLaunchPostRestoreRecovery(appScope) {
+                hasCheckedStasisAutoDownload = true
                 try {
                     // post-restore DB work must run here (fresh Room connections, post
                     // process restart): the restore worker's close()/reopen() cycle
@@ -438,16 +447,35 @@ class HomeScreenActivity : BaseActivity() {
 
                     RestoreAgent.reconcileSubscriptionEntries(appDb)
                     rdb.refresh(RefreshDatabase.ACTION_REFRESH_RESTORE) {
-                        PreferenceManager.getDefaultSharedPreferences(applicationContext)
-                            .edit(commit = true) {
-                                putBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
-                            }
+                        val committed =
+                            PreferenceManager.getDefaultSharedPreferences(applicationContext)
+                                .edit()
+                                .putBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
+                                .commit()
+                        if (!committed) {
+                            Logger.w(
+                                LOG_TAG_BACKUP_RESTORE,
+                                "failed to commit PREF_PENDING_POST_RESTORE=false"
+                            )
+                        }
                     }
-                    appDownloadManager.autoDownloadLocalBlocklistIfMissing()
+                    val autoResult = appDownloadManager.autoDownloadLocalBlocklistIfMissing()
+                    if (
+                        autoResult == AppDownloadManager.AutoDownloadResult.FAILURE ||
+                        autoResult == AppDownloadManager.AutoDownloadResult.DEFERRED
+                    ) {
+                        hasCheckedStasisAutoDownload = false
+                    }
                 } catch (e: CancellationException) {
                     hasCheckedStasisAutoDownload = false
                     throw e
                 }
+            }
+            if (launched == null) {
+                Logger.i(
+                    LOG_TAG_UI,
+                    "post-restore recovery already in flight; skipping duplicate launch"
+                )
             }
         }
     }
@@ -1269,5 +1297,30 @@ class HomeScreenActivity : BaseActivity() {
 
         @Volatile
         private var hasCheckedStasisAutoDownload = false
+
+        private val postRestoreRecoveryInFlight = AtomicBoolean(false)
+
+        @VisibleForTesting
+        internal fun tryLaunchPostRestoreRecovery(
+            scope: CoroutineScope,
+            dispatcher: CoroutineDispatcher = Dispatchers.IO,
+            block: suspend () -> Unit
+        ): Job? {
+            if (!postRestoreRecoveryInFlight.compareAndSet(false, true)) {
+                return null
+            }
+            return try {
+                val job = scope.launch(dispatcher) {
+                    block()
+                }
+                job.invokeOnCompletion {
+                    postRestoreRecoveryInFlight.set(false)
+                }
+                job
+            } catch (t: Throwable) {
+                postRestoreRecoveryInFlight.set(false)
+                throw t
+            }
+        }
     }
 }

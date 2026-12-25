@@ -272,6 +272,14 @@ class AppDownloadManager(
         SUCCESS(STATUS_SUCCESS)
     }
 
+    enum class AutoDownloadResult {
+        STARTED,
+        NOT_REQUIRED,
+        IN_PROGRESS,
+        DEFERRED,
+        FAILURE
+    }
+
     companion object {
         private const val INVALID_DOWNLOAD_ID = -1L
 
@@ -430,7 +438,13 @@ class AppDownloadManager(
         }
 
         if (isDownloadWorkActive(DownloadType.LOCAL)) {
-            Logger.i(LOG_TAG_DNS, "local blocklist download already active, skipping duplicate")
+            if (enableOnSuccess) {
+                persistentState.pendingEnableLocalBlocklistOnDownload = true
+            }
+            Logger.i(
+                LOG_TAG_DNS,
+                "local blocklist download already active, skipping duplicate (enableOnSuccess=$enableOnSuccess)"
+            )
             return DownloadManagerStatus.IN_PROGRESS
         }
 
@@ -640,19 +654,25 @@ class AppDownloadManager(
      * Triggers an in-app local blocklist download when local blocklists are enabled or have a
      * persisted stamp, but the on-disk files are missing.
      */
-    suspend fun autoDownloadLocalBlocklistIfMissing(): Boolean {
-        if (Utilities.isPlayStoreFlavour() || Utilities.isTvFlavour()) return false
+    suspend fun autoDownloadLocalBlocklistIfMissing(): AutoDownloadResult {
+        if (Utilities.isPlayStoreFlavour() || Utilities.isTvFlavour()) {
+            return AutoDownloadResult.NOT_REQUIRED
+        }
         if (BackupHelper.isBackupRestoreActive(context) ||
             BackupHelper.isRestoreDbSwapInProgress ||
             BackupHelper.isRestoreRestartPending
         ) {
-            return false
+            return AutoDownloadResult.DEFERRED
         }
         if (!persistentState.blocklistEnabled && persistentState.localBlocklistStamp.isEmpty()) {
-            return false
+            return AutoDownloadResult.NOT_REQUIRED
         }
-        if (hasLocalBlocklists(context, persistentState.localBlocklistTimestamp)) return false
-        if (isDownloadWorkActive(DownloadType.LOCAL)) return false
+        if (hasLocalBlocklists(context, persistentState.localBlocklistTimestamp)) {
+            return AutoDownloadResult.NOT_REQUIRED
+        }
+        if (isDownloadWorkActive(DownloadType.LOCAL)) {
+            return AutoDownloadResult.IN_PROGRESS
+        }
 
         val status = downloadLocalBlocklist(
             INIT_TIME_MS,
@@ -660,7 +680,15 @@ class AppDownloadManager(
             forceInApp = true,
             enableOnSuccess = false
         )
-        return status == DownloadManagerStatus.STARTED
+        return when (status) {
+            DownloadManagerStatus.STARTED,
+            DownloadManagerStatus.SUCCESS -> AutoDownloadResult.STARTED
+            DownloadManagerStatus.IN_PROGRESS -> AutoDownloadResult.IN_PROGRESS
+            DownloadManagerStatus.NOT_REQUIRED,
+            DownloadManagerStatus.NOT_AVAILABLE -> AutoDownloadResult.NOT_REQUIRED
+            DownloadManagerStatus.FAILURE,
+            DownloadManagerStatus.NOT_STARTED -> AutoDownloadResult.FAILURE
+        }
     }
 
     private fun startLocalBlocklistCoordinator(timestamp: Long, enableOnSuccess: Boolean = true) {

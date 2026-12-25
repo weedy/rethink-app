@@ -301,18 +301,20 @@ class RethinkBlocklistViewModel(
             val stampToApply = if (recomputed.isNotEmpty() || tags.isEmpty()) {
                 modifiedStamp = recomputed
                 recomputed
+            } else if (isEmptyLocalSetupWhileDisabled() && VpnController.getRDNS(LOCAL) == null) {
+                Logger.w(
+                    LOG_TAG_UI,
+                    "Apply: empty-stamp local setup without RDNS for ${tags.size} selected tags; deferring stamp encode"
+                )
+                ""
             } else {
                 Logger.w(
                     LOG_TAG_UI,
-                    "Apply: cannot encode ${tags.size} selected tags for ${type.name}; keeping previous modifiedStamp='${modifiedStamp.take(32)}'"
+                    "Apply: cannot encode ${tags.size} selected tags for ${type.name}; preserving persisted stamp"
                 )
-                modifiedStamp
+                return@withContext false
             }
 
-            if (stampToApply.isEmpty() && tags.isNotEmpty()) {
-                Logger.w(LOG_TAG_UI, "Apply: cannot encode ${tags.size} selected tags for ${type.name}; stamp stays empty")
-            }
-            
             setStamp(stampToApply)
             true
         }
@@ -320,11 +322,12 @@ class RethinkBlocklistViewModel(
 
     private suspend fun setStamp(stamp: String) {
         withContext(Dispatchers.IO) {
-            val blocklistCount =
-                if (isEmptyLocalSetupWhileDisabled() &&
+            val isEmptyLocalWithoutRdns =
+                isEmptyLocalSetupWhileDisabled() &&
                     VpnController.getRDNS(LOCAL) == null &&
                     stamp.isEmpty()
-                ) {
+            val blocklistCount =
+                if (isEmptyLocalWithoutRdns) {
                     (currentSelectedTags ?: selectedFileTags.value)?.size ?: 0
                 } else {
                     RethinkBlocklistManager.getTagsFromStamp(stamp, type).size
@@ -333,6 +336,9 @@ class RethinkBlocklistViewModel(
                 persistentState.localBlocklistStamp = stamp
                 persistentState.numberOfLocalBlocklists = blocklistCount
                 persistentState.blocklistEnabled = true
+                if (isEmptyLocalWithoutRdns && blocklistCount > 0) {
+                    RethinkBlocklistManager.markPendingLocalBlocklistReconciliation()
+                }
             } else {
                 appConfig.updateRethinkEndpoint(
                     Constants.RETHINK_DNS_PLUS,
