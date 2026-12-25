@@ -37,6 +37,7 @@ import com.celzero.bravedns.data.AppConfig
 import com.celzero.bravedns.download.BlocklistDownloadHelper
 import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.service.RethinkBlocklistManager
+import com.celzero.bravedns.service.VpnController
 import com.celzero.bravedns.util.Constants
 import com.celzero.bravedns.util.Constants.Companion.INIT_TIME_MS
 import com.celzero.bravedns.util.Constants.Companion.LOCAL_BLOCKLIST_DOWNLOAD_FOLDER_NAME
@@ -135,6 +136,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
                     // Persistence was already committed atomically inside readJson()'s
                     // blocklist write-exclusion lock.
                     Logger.i(LOG_TAG_DOWNLOAD, "Local blocklist download success, ts: $timestamp")
+                    VpnController.setRDNS()
                     RethinkBlocklistManager.reconcileLocalBlocklistState(persistentState)
                     Result.success()
                 }

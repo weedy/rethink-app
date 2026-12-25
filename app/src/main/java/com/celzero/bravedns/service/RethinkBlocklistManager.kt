@@ -432,67 +432,49 @@ object RethinkBlocklistManager : KoinComponent {
         }
     }
 
-    @Volatile
-    var pendingLocalBlocklistReconcile: Boolean = false
-        private set
-
-    fun markPendingLocalBlocklistReconciliation() {
-        pendingLocalBlocklistReconcile = true
-    }
-
     /**
-     * Replays a deferred local blocklist reconciliation once GoVpnAdapter has loaded local RDNS.
-     * Passing [localRdns] avoids re-entering [VpnController.setRDNS] from inside setRDNSLocal().
-     */
-    suspend fun replayPendingLocalBlocklistReconciliation(
-        persistentState: PersistentState,
-        localRdns: RDNS? = null
-    ) {
-        if (!pendingLocalBlocklistReconcile) return
-        reconcileLocalBlocklistState(persistentState, reloadRdns = false, localRdns = localRdns)
-    }
-
-    /**
-     * Reloads local RDNS after blocklist files are installed and reconciles the persisted stamp,
-     * DB tag selections, and selected count. If local RDNS is unavailable, marks reconciliation
-     * deferred so [GoVpnAdapter.setRDNSLocal] can replay it once loaded.
+     * Reconciles durable local blocklist state ([PersistentState.localBlocklistStamp], DB tag
+     * selections, and [PersistentState.numberOfLocalBlocklists]) with the attached local [RDNS]
+     * instance.
+     *
+     * Truth is derived purely from durable state with no in-memory pending flag:
+     * - Non-empty saved stamp: decode tags into DB when [RDNS] is available and align
+     *   `rdns.stamp` to the saved stamp. Returns `false` if [RDNS] is unavailable or applying the
+     *   stamp fails.
+     * - Empty saved stamp with non-empty DB tags: if [RDNS] is unavailable, returns `false`
+     *   (durable DB tags + empty stamp persist across process death automatically). If [RDNS] is
+     *   available, encodes `flagsToStamp(dbTags)`, persists the stamp, and applies `rdns.stamp`;
+     *   if encoding throws/returns empty or applying fails, returns `false`.
+     * - Empty saved stamp with empty DB tags: converged, returns `true`.
+     *
+     * [localRdns] is passed directly by [GoVpnAdapter.setRDNSLocal] to avoid re-entering
+     * [VpnController.setRDNS] from inside adapter attach.
      */
     suspend fun reconcileLocalBlocklistState(
         persistentState: PersistentState,
-        reloadRdns: Boolean = true,
         localRdns: RDNS? = null
-    ) {
-        // Publish pending before checking RDNS availability so a concurrent setRDNSLocal()
-        // cannot miss the deferred reconciliation if it finishes right before we read null.
-        pendingLocalBlocklistReconcile = true
-        if (reloadRdns) {
-            VpnController.setRDNS()
-        }
+    ): Boolean {
         val rdns = localRdns ?: VpnController.getRDNS(RethinkBlocklistType.LOCAL)
-        if (rdns == null) {
-            Logger.w(LOG_TAG_DNS, "reconcileLocalBlocklistState: LOCAL RDNS unavailable; deferring")
-            return
-        }
-
-        var needsRdnsReload = false
         var stampToApply: String? = null
+        var deferred = false
         var encodeFailed = false
+
         val ran = BackupHelper.runWithBlocklistWriteExclusion {
-            val stamp = persistentState.localBlocklistStamp
-            if (stamp.isNotEmpty()) {
+            val savedStamp = persistentState.localBlocklistStamp
+            if (savedStamp.isNotEmpty()) {
+                if (rdns == null) {
+                    deferred = true
+                    return@runWithBlocklistWriteExclusion
+                }
                 val tags =
-                    if (localRdns != null) {
-                        try {
-                            convertCsvToList(localRdns.stampToFlags(stamp))
-                        } catch (e: Exception) {
-                            Logger.e(
-                                LOG_TAG_VPN,
-                                "err tags2stamp for $stamp of type: LOCAL ${e.message}, $e"
-                            )
-                            emptySet()
-                        }
-                    } else {
-                        getTagsFromStamp(stamp, RethinkBlocklistType.LOCAL)
+                    try {
+                        convertCsvToList(rdns.stampToFlags(savedStamp))
+                    } catch (e: Exception) {
+                        Logger.e(
+                            LOG_TAG_VPN,
+                            "err tags2stamp for $savedStamp of type: LOCAL ${e.message}, $e"
+                        )
+                        emptySet()
                     }
                 if (tags.isNotEmpty()) {
                     val dbTags = getSelectedFileTagsLocal().toSet()
@@ -502,31 +484,28 @@ object RethinkBlocklistManager : KoinComponent {
                     }
                     persistentState.numberOfLocalBlocklists = tags.size
                 }
+                stampToApply = savedStamp
             } else {
                 val dbTags = getSelectedFileTagsLocal()
                 if (dbTags.isNotEmpty()) {
+                    if (rdns == null) {
+                        deferred = true
+                        return@runWithBlocklistWriteExclusion
+                    }
                     val computedStamp =
-                        if (localRdns != null) {
-                            try {
-                                localRdns.flagsToStamp(convertListToCsv(dbTags.toSet()), Backend.EB32)
-                            } catch (e: Exception) {
-                                Logger.e(
-                                    LOG_TAG_VPN,
-                                    "err stamp2tags for $dbTags of type: LOCAL ${e.message}, $e"
-                                )
-                                ""
-                            }
-                        } else {
-                            getStamp(dbTags.toSet(), RethinkBlocklistType.LOCAL)
+                        try {
+                            rdns.flagsToStamp(convertListToCsv(dbTags.toSet()), Backend.EB32)
+                        } catch (e: Exception) {
+                            Logger.e(
+                                LOG_TAG_VPN,
+                                "err stamp2tags for $dbTags of type: LOCAL ${e.message}, $e"
+                            )
+                            ""
                         }
                     if (computedStamp.isNotEmpty()) {
                         persistentState.localBlocklistStamp = computedStamp
                         persistentState.numberOfLocalBlocklists = dbTags.size
-                        if (reloadRdns) {
-                            needsRdnsReload = true
-                        } else {
-                            stampToApply = computedStamp
-                        }
+                        stampToApply = computedStamp
                     } else {
                         encodeFailed = true
                     }
@@ -534,56 +513,45 @@ object RethinkBlocklistManager : KoinComponent {
             }
         }
         if (ran == null) {
-            pendingLocalBlocklistReconcile = true
-            Logger.w(LOG_TAG_DNS, "reconcileLocalBlocklistState: deferred because restore is active or awaiting restart")
-            return
-        }
-
-        // Apply the computed stamp or reload RDNS strictly outside
-        // BackupHelper.runWithBlocklistWriteExclusion so GoVpnAdapter.setRDNSLocal() ->
-        // replayPendingLocalBlocklistReconciliation() cannot re-enter the non-reentrant
-        // blocklistDbMutex and deadlock. Clear pendingLocalBlocklistReconcile only after
-        // the apply succeeds; re-mark it pending if apply throws so the next reload retries.
-        val appliedStamp = stampToApply
-        if (needsRdnsReload) {
-            try {
-                VpnController.setRDNS()
-                pendingLocalBlocklistReconcile = false
-            } catch (e: CancellationException) {
-                pendingLocalBlocklistReconcile = true
-                throw e
-            } catch (e: Exception) {
-                pendingLocalBlocklistReconcile = true
-                Logger.e(
-                    LOG_TAG_DNS,
-                    "reconcileLocalBlocklistState: failed to reload RDNS after computing stamp: ${e.message}",
-                    e
-                )
-            }
-        } else if (appliedStamp != null) {
-            try {
-                rdns.stamp = appliedStamp
-                pendingLocalBlocklistReconcile = false
-            } catch (e: CancellationException) {
-                pendingLocalBlocklistReconcile = true
-                throw e
-            } catch (e: Exception) {
-                pendingLocalBlocklistReconcile = true
-                Logger.e(
-                    LOG_TAG_DNS,
-                    "reconcileLocalBlocklistState: failed to apply computed stamp to LOCAL RDNS: ${e.message}",
-                    e
-                )
-            }
-        } else if (encodeFailed) {
-            pendingLocalBlocklistReconcile = true
             Logger.w(
                 LOG_TAG_DNS,
-                "reconcileLocalBlocklistState: failed to encode stamp for selected tags; keeping pending"
+                "reconcileLocalBlocklistState: deferred because restore is active or awaiting restart"
             )
-        } else {
-            pendingLocalBlocklistReconcile = false
+            return false
         }
+        if (deferred) {
+            Logger.w(LOG_TAG_DNS, "reconcileLocalBlocklistState: LOCAL RDNS unavailable; deferring")
+            return false
+        }
+        if (encodeFailed) {
+            Logger.w(
+                LOG_TAG_DNS,
+                "reconcileLocalBlocklistState: failed to encode stamp for selected tags; leaving stamp empty"
+            )
+            return false
+        }
+
+        // Apply the stamp strictly outside BackupHelper.runWithBlocklistWriteExclusion so any
+        // downstream adapter callback cannot re-enter the non-reentrant blocklistDbMutex.
+        val appliedStamp = stampToApply
+        if (appliedStamp != null && rdns != null) {
+            return try {
+                if (rdns.stamp != appliedStamp) {
+                    rdns.stamp = appliedStamp
+                }
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.e(
+                    LOG_TAG_DNS,
+                    "reconcileLocalBlocklistState: failed to apply stamp to LOCAL RDNS: ${e.message}",
+                    e
+                )
+                false
+            }
+        }
+        return true
     }
 
     private fun convertCsvToList(csv: String?): Set<Int> {

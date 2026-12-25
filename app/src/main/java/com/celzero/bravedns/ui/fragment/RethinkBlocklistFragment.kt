@@ -758,6 +758,7 @@ class RethinkBlocklistFragment :
         hideDownloadUi()
         io {
             if (type.isLocal()) {
+                VpnController.setRDNS()
                 RethinkBlocklistManager.reconcileLocalBlocklistState(persistentState)
             }
             uiCtx {

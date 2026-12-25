@@ -26,6 +26,7 @@ import com.celzero.bravedns.download.BlocklistDownloadHelper.Companion.deleteBlo
 import com.celzero.bravedns.download.BlocklistDownloadHelper.Companion.deleteOldFiles
 import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.service.RethinkBlocklistManager
+import com.celzero.bravedns.service.VpnController
 import com.celzero.bravedns.util.Constants
 import com.celzero.bravedns.util.Constants.Companion.INIT_TIME_MS
 import com.celzero.bravedns.util.Constants.Companion.LOCAL_BLOCKLIST_DOWNLOAD_FOLDER_NAME
@@ -155,6 +156,7 @@ class FileHandleWorker(val context: Context, workerParameters: WorkerParameters)
 
             // Persistence was already committed atomically inside readJson()'s
             // blocklist write-exclusion lock before releasing the mutex.
+            VpnController.setRDNS()
             RethinkBlocklistManager.reconcileLocalBlocklistState(persistentState)
             // delete the old files in the external directory (downloaded by the download manager)
             deleteOldFiles(context, timestamp, RethinkBlocklistManager.DownloadType.LOCAL)

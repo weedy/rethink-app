@@ -336,9 +336,6 @@ class RethinkBlocklistViewModel(
                 persistentState.localBlocklistStamp = stamp
                 persistentState.numberOfLocalBlocklists = blocklistCount
                 persistentState.blocklistEnabled = true
-                if (isEmptyLocalWithoutRdns && blocklistCount > 0) {
-                    RethinkBlocklistManager.markPendingLocalBlocklistReconciliation()
-                }
             } else {
                 appConfig.updateRethinkEndpoint(
                     Constants.RETHINK_DNS_PLUS,

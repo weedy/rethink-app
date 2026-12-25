@@ -139,6 +139,7 @@ import org.koin.android.ext.android.inject
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
 
 class HomeScreenActivity : BaseActivity() {
@@ -276,12 +277,11 @@ class HomeScreenActivity : BaseActivity() {
         // handle intent receiver for backup/restore
         handleIntent()
 
-        if (!isPostRestorePendingOrRestart() && !hasCheckedStasisAutoDownload) {
-            hasCheckedStasisAutoDownload = true
+        if (!isPostRestorePendingOrRestart()) {
             // Use process-wide appScope so closing Home before the IO job starts
-            // does not leave the process-wide flag permanently set without running recovery.
+            // does not cancel recovery mid-flight; state transitions cleanly in try/finally.
             appScope.launch(Dispatchers.IO) {
-                try {
+                tryRunStasisAutoDownload {
                     if (
                         BackupHelper.isBackupRestoreActive(applicationContext) ||
                         BackupHelper.isRestoreDbSwapInProgress ||
@@ -291,19 +291,10 @@ class HomeScreenActivity : BaseActivity() {
                             LOG_TAG_BACKUP_RESTORE,
                             "deferring startup local blocklist auto-download while backup/restore is active"
                         )
-                        hasCheckedStasisAutoDownload = false
-                        return@launch
+                        AppDownloadManager.AutoDownloadResult.DEFERRED
+                    } else {
+                        appDownloadManager.autoDownloadLocalBlocklistIfMissing()
                     }
-                    val autoResult = appDownloadManager.autoDownloadLocalBlocklistIfMissing()
-                    if (
-                        autoResult == AppDownloadManager.AutoDownloadResult.FAILURE ||
-                        autoResult == AppDownloadManager.AutoDownloadResult.DEFERRED
-                    ) {
-                        hasCheckedStasisAutoDownload = false
-                    }
-                } catch (e: CancellationException) {
-                    hasCheckedStasisAutoDownload = false
-                    throw e
                 }
             }
         }
@@ -425,50 +416,40 @@ class HomeScreenActivity : BaseActivity() {
             // Run on process-wide appScope under a single-flight guard so activity
             // recreation before PREF_PENDING_POST_RESTORE clears cannot overlap readJson(REMOTE).
             val launched = tryLaunchPostRestoreRecovery(appScope) {
-                hasCheckedStasisAutoDownload = true
-                try {
-                    // post-restore DB work must run here (fresh Room connections, post
-                    // process restart): the restore worker's close()/reopen() cycle
-                    // permanently poisons the previous process' RoomDatabase instances
-                    if (
-                        !Utilities.hasRemoteBlocklists(
-                            applicationContext,
-                            persistentState.remoteBlocklistTimestamp
-                        )
-                    ) {
-                        RemoteFileTagUtil.moveFileToLocalDir(applicationContext, persistentState)
-                    } else {
-                        RethinkBlocklistManager.readJson(
-                            applicationContext,
-                            RethinkBlocklistManager.DownloadType.REMOTE,
-                            persistentState.remoteBlocklistTimestamp
-                        )
-                    }
+                // post-restore DB work must run here (fresh Room connections, post
+                // process restart): the restore worker's close()/reopen() cycle
+                // permanently poisons the previous process' RoomDatabase instances
+                if (
+                    !Utilities.hasRemoteBlocklists(
+                        applicationContext,
+                        persistentState.remoteBlocklistTimestamp
+                    )
+                ) {
+                    RemoteFileTagUtil.moveFileToLocalDir(applicationContext, persistentState)
+                } else {
+                    RethinkBlocklistManager.readJson(
+                        applicationContext,
+                        RethinkBlocklistManager.DownloadType.REMOTE,
+                        persistentState.remoteBlocklistTimestamp
+                    )
+                }
 
-                    RestoreAgent.reconcileSubscriptionEntries(appDb)
-                    rdb.refresh(RefreshDatabase.ACTION_REFRESH_RESTORE) {
-                        val committed =
-                            PreferenceManager.getDefaultSharedPreferences(applicationContext)
-                                .edit()
-                                .putBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
-                                .commit()
-                        if (!committed) {
-                            Logger.w(
-                                LOG_TAG_BACKUP_RESTORE,
-                                "failed to commit PREF_PENDING_POST_RESTORE=false"
-                            )
-                        }
+                RestoreAgent.reconcileSubscriptionEntries(appDb)
+                rdb.refresh(RefreshDatabase.ACTION_REFRESH_RESTORE) {
+                    val committed =
+                        PreferenceManager.getDefaultSharedPreferences(applicationContext)
+                            .edit()
+                            .putBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
+                            .commit()
+                    if (!committed) {
+                        Logger.w(
+                            LOG_TAG_BACKUP_RESTORE,
+                            "failed to commit PREF_PENDING_POST_RESTORE=false"
+                        )
                     }
-                    val autoResult = appDownloadManager.autoDownloadLocalBlocklistIfMissing()
-                    if (
-                        autoResult == AppDownloadManager.AutoDownloadResult.FAILURE ||
-                        autoResult == AppDownloadManager.AutoDownloadResult.DEFERRED
-                    ) {
-                        hasCheckedStasisAutoDownload = false
-                    }
-                } catch (e: CancellationException) {
-                    hasCheckedStasisAutoDownload = false
-                    throw e
+                }
+                tryRunStasisAutoDownload {
+                    appDownloadManager.autoDownloadLocalBlocklistIfMissing()
                 }
             }
             if (launched == null) {
@@ -1295,8 +1276,46 @@ class HomeScreenActivity : BaseActivity() {
     companion object {
         const val EXTRA_AUTO_START_VPN = "extra_auto_start_vpn"
 
-        @Volatile
-        private var hasCheckedStasisAutoDownload = false
+        @VisibleForTesting
+        internal enum class StasisAutoDownloadState {
+            IDLE,
+            IN_FLIGHT,
+            DONE
+        }
+
+        @VisibleForTesting
+        internal val stasisAutoDownloadState =
+            AtomicReference(StasisAutoDownloadState.IDLE)
+
+        @VisibleForTesting
+        internal suspend fun tryRunStasisAutoDownload(
+            block: suspend () -> AppDownloadManager.AutoDownloadResult
+        ): Boolean {
+            if (
+                !stasisAutoDownloadState.compareAndSet(
+                    StasisAutoDownloadState.IDLE,
+                    StasisAutoDownloadState.IN_FLIGHT
+                )
+            ) {
+                return false
+            }
+            var nextState = StasisAutoDownloadState.IDLE
+            try {
+                nextState =
+                    when (block()) {
+                        AppDownloadManager.AutoDownloadResult.STARTED,
+                        AppDownloadManager.AutoDownloadResult.NOT_REQUIRED,
+                        AppDownloadManager.AutoDownloadResult.IN_PROGRESS ->
+                            StasisAutoDownloadState.DONE
+                        AppDownloadManager.AutoDownloadResult.DEFERRED,
+                        AppDownloadManager.AutoDownloadResult.FAILURE ->
+                            StasisAutoDownloadState.IDLE
+                    }
+                return true
+            } finally {
+                stasisAutoDownloadState.set(nextState)
+            }
+        }
 
         private val postRestoreRecoveryInFlight = AtomicBoolean(false)
 
