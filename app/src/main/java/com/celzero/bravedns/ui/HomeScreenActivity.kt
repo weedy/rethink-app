@@ -31,8 +31,8 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.VisibleForTesting
 import androidx.core.content.ContextCompat
-import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
@@ -60,6 +60,7 @@ import com.celzero.bravedns.database.AppDatabase
 import com.celzero.bravedns.database.RefreshDatabase
 import com.celzero.bravedns.database.SmartDnsEndpoint
 import com.celzero.bravedns.database.SmartDnsEndpointRepository
+import com.celzero.bravedns.download.AppDownloadManager
 import com.celzero.bravedns.iab.InAppBillingHandler
 import com.celzero.bravedns.rpnproxy.RpnProxyManager
 import com.celzero.bravedns.service.AppUpdater
@@ -119,6 +120,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import com.celzero.bravedns.ui.compose.ActivityFragmentContainer
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -133,6 +137,8 @@ import org.koin.android.ext.android.get
 import org.koin.android.ext.android.inject
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
 
 class HomeScreenActivity : BaseActivity() {
@@ -200,6 +206,8 @@ class HomeScreenActivity : BaseActivity() {
     private val rdb by inject<RefreshDatabase>()
     private val appConfig by inject<AppConfig>()
     private val smartDnsEndpointRepository by inject<SmartDnsEndpointRepository>()
+    private val appDownloadManager by inject<AppDownloadManager>()
+    private val appScope by inject<CoroutineScope>()
 
     // two launchers encode check interactivity at registration; the framework
     // redelivers flow results across recreation/process death
@@ -268,6 +276,28 @@ class HomeScreenActivity : BaseActivity() {
         // handle intent receiver for backup/restore
         handleIntent()
 
+        if (!isPostRestorePendingOrRestart()) {
+            // Use process-wide appScope so closing Home before the IO job starts
+            // does not cancel recovery mid-flight; state transitions cleanly in try/finally.
+            appScope.launch(Dispatchers.IO) {
+                tryRunStasisAutoDownload {
+                    if (
+                        BackupHelper.isBackupRestoreActive(applicationContext) ||
+                        BackupHelper.isRestoreDbSwapInProgress ||
+                        BackupHelper.isRestoreRestartPending
+                    ) {
+                        Logger.i(
+                            LOG_TAG_BACKUP_RESTORE,
+                            "deferring startup local blocklist auto-download while backup/restore is active"
+                        )
+                        AppDownloadManager.AutoDownloadResult.DEFERRED
+                    } else {
+                        appDownloadManager.autoDownloadLocalBlocklistIfMissing()
+                    }
+                }
+            }
+        }
+
         if (autoStartFromOnboarding && !isBackupRestore) {
             maybeAutoStartVpnAfterOnboarding(freshInstallSetupJob)
         }
@@ -328,9 +358,9 @@ class HomeScreenActivity : BaseActivity() {
     }
 
     private fun isPostRestorePendingOrRestart(targetIntent: Intent? = this.intent): Boolean {
-        if (targetIntent?.getBooleanExtra(INTENT_RESTART_APP, false) == true) return true
-        return PreferenceManager.getDefaultSharedPreferences(this)
-            .getBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
+        return targetIntent?.getBooleanExtra(INTENT_RESTART_APP, false) == true ||
+            PreferenceManager.getDefaultSharedPreferences(this)
+                .getBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
     }
 
     private fun isBackupFileUri(uri: Uri?): Boolean {
@@ -381,47 +411,65 @@ class HomeScreenActivity : BaseActivity() {
         if (isPostRestorePendingOrRestart(currentIntent)) {
             currentIntent.removeExtra(INTENT_RESTART_APP)
             Logger.i(LOG_TAG_UI, "Restart from restore, so refreshing app database...")
-            io {
+            val appCtx = applicationContext
+            val appDb = get<AppDatabase>()
+            // Run on process-wide appScope under a single-flight guard so activity
+            // recreation before PREF_PENDING_POST_RESTORE clears cannot overlap readJson(REMOTE).
+            val launched = tryLaunchPostRestoreRecovery(appScope) {
                 // post-restore DB work must run here (fresh Room connections, post
                 // process restart): the restore worker's close()/reopen() cycle
-                // permanently poisons the previous process' RoomDatabase instances
+                // permanently poisons the previous process' RoomDatabase instances.
+                // Launch on process-wide appScope so Activity recreation cannot cancel it.
                 if (
                     !Utilities.hasRemoteBlocklists(
-                        applicationContext,
+                        appCtx,
                         persistentState.remoteBlocklistTimestamp
                     )
                 ) {
-                    RemoteFileTagUtil.moveFileToLocalDir(applicationContext, persistentState)
+                    RemoteFileTagUtil.moveFileToLocalDir(appCtx, persistentState)
                 } else {
                     RethinkBlocklistManager.readJson(
-                        applicationContext,
+                        appCtx,
                         RethinkBlocklistManager.DownloadType.REMOTE,
                         persistentState.remoteBlocklistTimestamp
                     )
                 }
 
-                if (
-                    persistentState.localBlocklistTimestamp > Constants.INIT_TIME_MS &&
-                        !Utilities.hasLocalBlocklists(
-                            applicationContext,
-                            persistentState.localBlocklistTimestamp
+                RestoreAgent.reconcileSubscriptionEntries(appDb)
+                rdb.refreshWithResult(RefreshDatabase.ACTION_REFRESH_RESTORE) { restoreOk ->
+                    if (!restoreOk) {
+                        Logger.w(
+                            LOG_TAG_BACKUP_RESTORE,
+                            "post-restore refresh failed; retaining PREF_PENDING_POST_RESTORE for retry"
                         )
-                ) {
-                    Logger.i(
-                        LOG_TAG_UI,
-                        "Local blocklist files missing after restore (ts=${persistentState.localBlocklistTimestamp}); disabling local blocklist until re-downloaded"
-                    )
-                    persistentState.localBlocklistTimestamp = Constants.INIT_TIME_MS
-                    persistentState.blocklistEnabled = false
+                        return@refreshWithResult
+                    }
+                    val committed =
+                        PreferenceManager.getDefaultSharedPreferences(appCtx)
+                            .edit()
+                            .putBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
+                            .commit()
+                    if (!committed) {
+                        Logger.w(
+                            LOG_TAG_BACKUP_RESTORE,
+                            "failed to commit PREF_PENDING_POST_RESTORE=false"
+                        )
+                    }
                 }
-
-                RestoreAgent.reconcileSubscriptionEntries(get<AppDatabase>())
-                rdb.refresh(RefreshDatabase.ACTION_REFRESH_RESTORE) {
-                    PreferenceManager.getDefaultSharedPreferences(applicationContext)
-                        .edit(commit = true) {
-                            putBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
-                        }
+                tryRunStasisAutoDownload {
+                    appDownloadManager.autoDownloadLocalBlocklistIfMissing()
                 }
+            }
+            if (launched == null) {
+                Logger.i(
+                    LOG_TAG_UI,
+                    "post-restore recovery already in flight; skipping duplicate launch"
+                )
+            }
+        } else if (WireguardManager.hasPendingWgRestoreManifest(this)) {
+            Logger.i(LOG_TAG_UI, "Pending WireGuard restore manifest detected; running WG-only recovery check...")
+            appScope.launch(Dispatchers.IO) {
+                WireguardManager.reconcilePendingRestoreIfNeeded()
             }
         }
     }
@@ -1240,5 +1288,71 @@ class HomeScreenActivity : BaseActivity() {
 
     companion object {
         const val EXTRA_AUTO_START_VPN = "extra_auto_start_vpn"
+
+        @VisibleForTesting
+        internal enum class StasisAutoDownloadState {
+            IDLE,
+            IN_FLIGHT,
+            DONE
+        }
+
+        @VisibleForTesting
+        internal val stasisAutoDownloadState =
+            AtomicReference(StasisAutoDownloadState.IDLE)
+
+        @VisibleForTesting
+        internal suspend fun tryRunStasisAutoDownload(
+            block: suspend () -> AppDownloadManager.AutoDownloadResult
+        ): Boolean {
+            if (
+                !stasisAutoDownloadState.compareAndSet(
+                    StasisAutoDownloadState.IDLE,
+                    StasisAutoDownloadState.IN_FLIGHT
+                )
+            ) {
+                return false
+            }
+            var nextState = StasisAutoDownloadState.IDLE
+            try {
+                nextState =
+                    when (block()) {
+                        AppDownloadManager.AutoDownloadResult.STARTED,
+                        AppDownloadManager.AutoDownloadResult.NOT_REQUIRED,
+                        AppDownloadManager.AutoDownloadResult.IN_PROGRESS ->
+                            StasisAutoDownloadState.DONE
+                        AppDownloadManager.AutoDownloadResult.DEFERRED,
+                        AppDownloadManager.AutoDownloadResult.FAILURE ->
+                            StasisAutoDownloadState.IDLE
+                    }
+                return true
+            } finally {
+                stasisAutoDownloadState.set(nextState)
+            }
+        }
+
+        private val postRestoreRecoveryInFlight = AtomicBoolean(false)
+
+        @VisibleForTesting
+        internal fun tryLaunchPostRestoreRecovery(
+            scope: CoroutineScope,
+            dispatcher: CoroutineDispatcher = Dispatchers.IO,
+            block: suspend () -> Unit
+        ): Job? {
+            if (!postRestoreRecoveryInFlight.compareAndSet(false, true)) {
+                return null
+            }
+            return try {
+                val job = scope.launch(dispatcher) {
+                    block()
+                }
+                job.invokeOnCompletion {
+                    postRestoreRecoveryInFlight.set(false)
+                }
+                job
+            } catch (t: Throwable) {
+                postRestoreRecoveryInFlight.set(false)
+                throw t
+            }
+        }
     }
 }
