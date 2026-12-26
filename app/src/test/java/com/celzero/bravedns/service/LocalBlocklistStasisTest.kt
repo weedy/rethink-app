@@ -73,6 +73,9 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
+import org.koin.dsl.module
 import org.objenesis.ObjenesisStd
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -97,6 +100,8 @@ class LocalBlocklistStasisTest {
 
     @Before
     fun setUp() {
+        BackupHelper.isRestoreDbSwapInProgress = false
+        BackupHelper.isRestoreRestartPending = false
         Dispatchers.setMain(mainDispatcher)
         context = RuntimeEnvironment.getApplication()
         WorkManagerTestInitHelper.initializeTestWorkManager(context)
@@ -116,10 +121,12 @@ class LocalBlocklistStasisTest {
 
     private fun awaitCondition(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
-        while (!predicate() && System.currentTimeMillis() < deadline) {
+        var met = predicate()
+        while (!met && System.currentTimeMillis() < deadline) {
             Thread.sleep(10)
+            met = predicate()
         }
-        assertTrue("Timed out waiting for condition", predicate())
+        assertTrue("Timed out waiting for condition", met)
     }
 
     private fun newGoVpnAdapter(tunnel: Tunnel): GoVpnAdapter {
@@ -805,25 +812,20 @@ class LocalBlocklistStasisTest {
             BackupHelper.isRestoreDbSwapInProgress = true
         }
 
-        val localRepoField = RethinkBlocklistManager::class.java
-            .getDeclaredField("localFileTagRepository\$delegate").apply { isAccessible = true }
-        val packsRepoField = RethinkBlocklistManager::class.java
-            .getDeclaredField("localBlocklistPacksMapRepository\$delegate").apply { isAccessible = true }
-        val stateField = RethinkBlocklistManager::class.java
-            .getDeclaredField("persistentState\$delegate").apply { isAccessible = true }
-
-        val origLocalRepo = localRepoField.get(RethinkBlocklistManager)
-        val origPacksRepo = packsRepoField.get(RethinkBlocklistManager)
-        val origState = stateField.get(RethinkBlocklistManager)
-
         BackupHelper.isRestoreDbSwapInProgress = false
         BackupHelper.isRestoreRestartPending = false
         var committed = false
+        stopKoin()
+        startKoin {
+            modules(
+                module {
+                    single<RethinkLocalFileTagRepository> { mockLocalRepo }
+                    single<LocalBlocklistPacksMapRepository> { mockPacksRepo }
+                    single<PersistentState> { persistentState }
+                }
+            )
+        }
         try {
-            localRepoField.set(RethinkBlocklistManager, lazy { mockLocalRepo })
-            packsRepoField.set(RethinkBlocklistManager, lazy { mockPacksRepo })
-            stateField.set(RethinkBlocklistManager, lazy { persistentState })
-
             val ok = RethinkBlocklistManager.readJson(context, DownloadType.LOCAL, ts) {
                 committed = true
                 persistentState.localBlocklistTimestamp = ts
@@ -835,9 +837,7 @@ class LocalBlocklistStasisTest {
         } finally {
             BackupHelper.isRestoreDbSwapInProgress = false
             BackupHelper.isRestoreRestartPending = false
-            localRepoField.set(RethinkBlocklistManager, origLocalRepo)
-            packsRepoField.set(RethinkBlocklistManager, origPacksRepo)
-            stateField.set(RethinkBlocklistManager, origState)
+            stopKoin()
             Utilities.deleteRecursive(dir)
         }
     }
