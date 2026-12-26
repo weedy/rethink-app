@@ -111,7 +111,7 @@ class LocalBlocklistStasisTest {
         clearAllMocks()
         BackupHelper.isRestoreDbSwapInProgress = false
         BackupHelper.isRestoreRestartPending = false
-        HomeScreenActivity.stasisAutoDownloadState.set(HomeScreenActivity.StasisAutoDownloadState.IDLE)
+        HomeScreenActivity.stasisAutoDownloadState.set(HomeScreenActivity.Companion.StasisAutoDownloadState.IDLE)
     }
 
     private fun awaitCondition(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
@@ -916,7 +916,7 @@ class LocalBlocklistStasisTest {
 
     @Test
     fun `HomeScreenActivity tryRunStasisAutoDownload transitions atomically across all outcomes and exceptions`() = runBlocking {
-        HomeScreenActivity.stasisAutoDownloadState.set(HomeScreenActivity.StasisAutoDownloadState.IDLE)
+        HomeScreenActivity.stasisAutoDownloadState.set(HomeScreenActivity.Companion.StasisAutoDownloadState.IDLE)
 
         // Concurrent caller rejected while IN_FLIGHT.
         val started = CountDownLatch(1)
@@ -929,7 +929,7 @@ class LocalBlocklistStasisTest {
         }
         assertTrue(started.await(2, TimeUnit.SECONDS))
         assertEquals(
-            HomeScreenActivity.StasisAutoDownloadState.IN_FLIGHT,
+            HomeScreenActivity.Companion.StasisAutoDownloadState.IN_FLIGHT,
             HomeScreenActivity.stasisAutoDownloadState.get()
         )
         assertFalse(
@@ -942,7 +942,7 @@ class LocalBlocklistStasisTest {
         release.complete(AppDownloadManager.AutoDownloadResult.DEFERRED)
         assertTrue(firstJob.await())
         assertEquals(
-            HomeScreenActivity.StasisAutoDownloadState.IDLE,
+            HomeScreenActivity.Companion.StasisAutoDownloadState.IDLE,
             HomeScreenActivity.stasisAutoDownloadState.get()
         )
 
@@ -953,7 +953,7 @@ class LocalBlocklistStasisTest {
             }
         )
         assertEquals(
-            HomeScreenActivity.StasisAutoDownloadState.IDLE,
+            HomeScreenActivity.Companion.StasisAutoDownloadState.IDLE,
             HomeScreenActivity.stasisAutoDownloadState.get()
         )
 
@@ -968,7 +968,7 @@ class LocalBlocklistStasisTest {
         }
         assertTrue(caught)
         assertEquals(
-            HomeScreenActivity.StasisAutoDownloadState.IDLE,
+            HomeScreenActivity.Companion.StasisAutoDownloadState.IDLE,
             HomeScreenActivity.stasisAutoDownloadState.get()
         )
 
@@ -978,10 +978,10 @@ class LocalBlocklistStasisTest {
             AppDownloadManager.AutoDownloadResult.NOT_REQUIRED,
             AppDownloadManager.AutoDownloadResult.IN_PROGRESS
         )) {
-            HomeScreenActivity.stasisAutoDownloadState.set(HomeScreenActivity.StasisAutoDownloadState.IDLE)
+            HomeScreenActivity.stasisAutoDownloadState.set(HomeScreenActivity.Companion.StasisAutoDownloadState.IDLE)
             assertTrue(HomeScreenActivity.tryRunStasisAutoDownload { terminal })
             assertEquals(
-                HomeScreenActivity.StasisAutoDownloadState.DONE,
+                HomeScreenActivity.Companion.StasisAutoDownloadState.DONE,
                 HomeScreenActivity.stasisAutoDownloadState.get()
             )
             var called = false
