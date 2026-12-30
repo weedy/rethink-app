@@ -113,16 +113,19 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
 
     companion object {
         private const val KEY_INCLUDE_WIREGUARD = "include_wireguard"
+        private const val KEY_BACKUP_PASSWORD_TOKEN = "backup_password_token"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         includeWireGuard = savedInstanceState?.getBoolean(KEY_INCLUDE_WIREGUARD, true) ?: true
+        pendingBackupPasswordToken = savedInstanceState?.getString(KEY_BACKUP_PASSWORD_TOKEN)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         _binding?.saveText(outState)
         outState.putBoolean(KEY_INCLUDE_WIREGUARD, includeWireGuard)
+        outState.putString(KEY_BACKUP_PASSWORD_TOKEN, pendingBackupPasswordToken)
         super.onSaveInstanceState(outState)
     }
 
@@ -157,7 +160,13 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
     }
 
     override fun onDestroy() {
-        BackupCrypto.clearPendingPassword(pendingBackupPasswordToken)
+        // Keep the opaque UUID token across config changes (e.g. rotation while the
+        // SAF document picker is open) so returning RESULT_OK does not silently write
+        // an unencrypted backup. On process death the in-memory token is gone and
+        // BackupAgent fails closed with ERR_PASSWORD_REQUIRED.
+        if (activity?.isChangingConfigurations != true) {
+            BackupCrypto.clearPendingPassword(pendingBackupPasswordToken)
+        }
         pendingBackupPasswordToken = null
         super.onDestroy()
     }
@@ -667,10 +676,9 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
     }
 
     private fun readEditTextChars(editText: EditText): CharArray {
-        val len = editText.length()
-        val chars = CharArray(len)
-        editText.text?.getChars(0, len, chars, 0)
-        return chars
+        val text = editText.text ?: return CharArray(0)
+        val len = text.length
+        return CharArray(len) { idx -> text[idx] }
     }
 
     private fun showRestorePasswordDialog(fileUri: Uri?, filePath: String?) {
@@ -970,7 +978,7 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
             BackupCrypto.clearPendingPassword(passwordToken)
             return false
         }
-        if (!isAdded || _binding == null) return false
+        if (!isAdded || _binding == null) return true
         setWorkInProgressUi(true, getString(R.string.brbs_backup_in_progress))
         observeBackupWorker(downloadWatcher.id)
         return true
@@ -1012,7 +1020,7 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
                 )
             }
         }
-        return accepted && isAdded && _binding != null
+        return accepted
     }
 
     private fun showBackupFailureDialog(reason: String? = null) {
@@ -1022,7 +1030,9 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
         builder.setMessage(BackupHelper.resolveBackupErrorMessageRes(reason))
         builder.setPositiveButton(getString(R.string.brbs_backup_dialog_failure_positive)) { _, _
             ->
-            backup()
+            // Route through showBackupDialog() so users re-confirm optional encryption
+            // instead of silently retrying as plaintext after the one-shot token was consumed.
+            showBackupDialog()
         }
         builder.setNegativeButton(getString(R.string.lbl_dismiss)) { _, _ ->
             // no-op

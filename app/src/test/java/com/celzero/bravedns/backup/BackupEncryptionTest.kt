@@ -64,12 +64,18 @@ class BackupEncryptionTest {
         }
         BackupCrypto.clearAllPendingPasswords()
         BackupCrypto.monotonicClockMs = { 1_000L }
+        BackupHelper.isRestoreDbSwapInProgress = false
+        BackupHelper.isRestoreRestartPending = false
+        BackupHelper.isRestoreRestartScheduled = false
     }
 
     @After
     fun tearDown() {
         BackupCrypto.clearAllPendingPasswords()
         BackupCrypto.monotonicClockMs = { android.os.SystemClock.elapsedRealtime() }
+        BackupHelper.isRestoreDbSwapInProgress = false
+        BackupHelper.isRestoreRestartPending = false
+        BackupHelper.isRestoreRestartScheduled = false
         unmockkAll()
         BackupHelper.getTempDir(context).deleteRecursively()
         workDir.deleteRecursively()
