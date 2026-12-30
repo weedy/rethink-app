@@ -23,10 +23,14 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import com.celzero.bravedns.util.Logger
 import com.celzero.bravedns.util.Logger.LOG_TAG_CONNECTION
 import com.celzero.bravedns.util.Utilities.isAtleastS
 import com.celzero.bravedns.util.safeGetNetworkCapabilities
+import kotlin.math.min
 
 /**
  * A lightweight network observer that forwards raw network lifecycle events for
@@ -37,10 +41,36 @@ import com.celzero.bravedns.util.safeGetNetworkCapabilities
  * side-effect, which remains [ConnectionMonitor]'s responsibility). For Cellular
  * networks the SSID is always null and only the event type is forwarded.
  */
-class NetworkLifecycleObserver(
+class NetworkLifecycleObserver @JvmOverloads constructor(
     private val context: Context,
-    private val listener: Listener
+    private val listener: Listener,
+    private val retryScheduler: RetryScheduler = HandlerRetryScheduler(),
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val retryDelaysMs: LongArray = DEFAULT_RETRY_DELAYS_MS,
+    private val maxRetryWindowMs: Long = DEFAULT_MAX_RETRY_WINDOW_MS
 ) {
+
+    /**
+     * Schedules and cancels internal registration retries so transient
+     * [ConnectivityManager.registerNetworkCallback] failures recover without
+     * requiring repeated `onStartCommand()` calls.
+     */
+    interface RetryScheduler {
+        fun schedule(delayMs: Long, task: Runnable)
+        fun cancel(task: Runnable)
+    }
+
+    private class HandlerRetryScheduler : RetryScheduler {
+        private val handler by lazy { Handler(Looper.getMainLooper()) }
+
+        override fun schedule(delayMs: Long, task: Runnable) {
+            handler.postDelayed(task, delayMs)
+        }
+
+        override fun cancel(task: Runnable) {
+            handler.removeCallbacks(task)
+        }
+    }
 
     /**
      * Custom callback invoked by [NetworkLifecycleObserver] whenever a tracked network
@@ -87,6 +117,8 @@ class NetworkLifecycleObserver(
             .build()
 
 
+    private val lock = Any()
+
     @Volatile
     private var connectivityManager: ConnectivityManager? = null
     @Volatile
@@ -98,6 +130,12 @@ class NetworkLifecycleObserver(
 
     @Volatile
     private var stopped: Boolean = false
+
+    // All retry/lifecycle fields below are guarded by [lock].
+    private var generation: Long = 0L
+    private var retryAttempt: Int = 0
+    private var retryDeadlineElapsedMs: Long = 0L
+    private var pendingRetry: Runnable? = null
 
     private fun createCallback(resolveSsid: Boolean): ConnectivityManager.NetworkCallback {
         val label = if (resolveSsid) "wifi(ssid)" else "cellular"
@@ -267,95 +305,217 @@ class NetworkLifecycleObserver(
     }
 
     /**
-     * Registers the network callbacks
+     * Registers the network callbacks, scheduling bounded internal retry/backoff
+     * (serialized with [stop]) if either callback fails transiently.
      *
-     * @return` true if the Cellular callback registered successfully (WiFi is
-     *         best-effort and may fail), or the observer was already active;
-     *         false if the connectivity manager is unavailable or the Cellular
-     *         registration threw (any successful WiFi callback is rolled back).
+     * @return true if the Cellular callback registered successfully (WiFi is
+     *         best-effort and retried internally if it fails), or the observer
+     *         was already active with both callbacks; false if the connectivity
+     *         manager is unavailable or the Cellular registration threw (any
+     *         successful WiFi callback is rolled back and retried internally).
      */
     fun start(): Boolean {
-        if (wifiCallback != null || cellularCallback != null) {
-            Logger.d(LOG_TAG_CONNECTION, "$TAG; already started, ignoring start()")
-            return true
-        }
-        Logger.i(LOG_TAG_CONNECTION, "$TAG; start()")
-        val manager = connectivityManager
-            ?: (context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
-                as? ConnectivityManager)?.also { connectivityManager = it }
-        if (manager == null) {
-            Logger.w(LOG_TAG_CONNECTION, "$TAG; ConnectivityManager unavailable")
-            return false
-        }
-        // (Re)enable forwarding before any callback is registered, so that the new
-        // callbacks are not dropped by the stopped-guard in dispatch().
-        stopped = false
-        // WiFi and Cellular are independent transports, so each registration is
-        // attempted independently: a failing WiFi registration no longer prevents
-        // cellular-only observation. The atomic rollback contract is preserved for
-        // the case where WiFi succeeded but Cellular then fails.
-        val wifiCb = createCallback(resolveSsid = true)
-        var wifiRegistered = false
-        try {
-            manager.registerNetworkCallback(wifiNetworkRequest, wifiCb)
-            wifiCallback = wifiCb
-            wifiRegistered = true
-            Logger.i(LOG_TAG_CONNECTION, "$TAG; wifi callback registered, inclLocationInfo? ${isAtleastS()}")
-        } catch (e: Exception) {
-            Logger.w(LOG_TAG_CONNECTION, "$TAG; err registering wifi callback", e)
-        }
-
-        // Cellular registration is attempted regardless of the WiFi outcome.
-        val cellCb = createCallback(resolveSsid = false)
-        try {
-            manager.registerNetworkCallback(cellularNetworkRequest, cellCb)
-            cellularCallback = cellCb
-            Logger.i(LOG_TAG_CONNECTION, "$TAG; cellular callback registered")
-        } catch (e: Exception) {
-            if (wifiRegistered) {
-                // Roll back the WiFi callback so start() stays atomic when Cellular
-                // fails alongside a successful WiFi registration.
-                Logger.w(LOG_TAG_CONNECTION, "$TAG; err registering cellular callback, rolling back wifi", e)
-                wifiCallback = null
-                try {
-                    manager.unregisterNetworkCallback(wifiCb)
-                } catch (e2: Exception) {
-                    Logger.w(LOG_TAG_CONNECTION, "$TAG; err rolling back wifi callback", e2)
-                }
-            } else {
-                Logger.w(LOG_TAG_CONNECTION, "$TAG; err registering cellular callback", e)
+        var rollbackWifi: ConnectivityManager.NetworkCallback? = null
+        var managerForRollback: ConnectivityManager? = null
+        val result = synchronized(lock) {
+            if (wifiCallback != null && cellularCallback != null) {
+                cancelRetryLocked()
+                Logger.d(LOG_TAG_CONNECTION, "$TAG; already started, ignoring start()")
+                return@synchronized true
             }
-            return false
+            Logger.i(LOG_TAG_CONNECTION, "$TAG; start()")
+            val manager = connectivityManager
+                ?: (context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                    as? ConnectivityManager)?.also { connectivityManager = it }
+            if (manager == null) {
+                Logger.w(LOG_TAG_CONNECTION, "$TAG; ConnectivityManager unavailable")
+                return@synchronized false
+            }
+            // Advance generation and cancel any stale retry before re-arming callbacks.
+            cancelRetryLocked()
+            val currentGen = ++generation
+            stopped = false
+            retryAttempt = 0
+            retryDeadlineElapsedMs = clockMs() + maxRetryWindowMs
+            val outcome = registerMissingCallbacksLocked(manager, currentGen)
+            rollbackWifi = outcome.rollbackWifi
+            managerForRollback = manager
+            outcome.cellularActive
+        }
+        unregisterSafely(managerForRollback, rollbackWifi, "rolling back wifi callback")
+        return result
+    }
+
+    private data class RegistrationOutcome(
+        val cellularActive: Boolean,
+        val rollbackWifi: ConnectivityManager.NetworkCallback? = null
+    )
+
+    private fun registerMissingCallbacksLocked(
+        manager: ConnectivityManager,
+        expectedGen: Long
+    ): RegistrationOutcome {
+        var wifiJustRegistered: ConnectivityManager.NetworkCallback? = null
+        if (wifiCallback == null) {
+            val wifiCb = createCallback(resolveSsid = true)
+            try {
+                manager.registerNetworkCallback(wifiNetworkRequest, wifiCb)
+                wifiCallback = wifiCb
+                wifiJustRegistered = wifiCb
+                Logger.i(
+                    LOG_TAG_CONNECTION,
+                    "$TAG; wifi callback registered, inclLocationInfo? ${isAtleastS()}"
+                )
+            } catch (e: Exception) {
+                Logger.w(LOG_TAG_CONNECTION, "$TAG; err registering wifi callback", e)
+            }
         }
 
-        Logger.i(LOG_TAG_CONNECTION, "$TAG; start() ok, wifi? $wifiRegistered, cellular? true")
-        return true
+        val wifiRegistered = wifiCallback != null
+        if (cellularCallback == null) {
+            val cellCb = createCallback(resolveSsid = false)
+            try {
+                manager.registerNetworkCallback(cellularNetworkRequest, cellCb)
+                cellularCallback = cellCb
+                Logger.i(LOG_TAG_CONNECTION, "$TAG; cellular callback registered")
+            } catch (e: Exception) {
+                val rollback = if (wifiJustRegistered != null) {
+                    // Roll back the WiFi callback so this attempt stays atomic when Cellular
+                    // fails alongside a newly registered WiFi callback.
+                    Logger.w(
+                        LOG_TAG_CONNECTION,
+                        "$TAG; err registering cellular callback, rolling back wifi",
+                        e
+                    )
+                    wifiCallback = null
+                    wifiJustRegistered
+                } else {
+                    Logger.w(LOG_TAG_CONNECTION, "$TAG; err registering cellular callback", e)
+                    null
+                }
+                scheduleNextRetryLocked(expectedGen, clockMs())
+                return RegistrationOutcome(cellularActive = false, rollbackWifi = rollback)
+            }
+        }
+
+        if (!wifiRegistered) {
+            // Cellular is active; retry WiFi registration independently in the background.
+            scheduleNextRetryLocked(expectedGen, clockMs())
+        } else {
+            retryAttempt = 0
+            retryDeadlineElapsedMs = 0L
+        }
+        Logger.i(
+            LOG_TAG_CONNECTION,
+            "$TAG; start() ok, wifi? $wifiRegistered, cellular? true"
+        )
+        return RegistrationOutcome(cellularActive = true)
+    }
+
+    private fun attemptRetry(expectedGen: Long) {
+        var rollbackWifi: ConnectivityManager.NetworkCallback? = null
+        var managerForRollback: ConnectivityManager? = null
+        synchronized(lock) {
+            pendingRetry = null
+            if (stopped || expectedGen != generation) {
+                Logger.d(LOG_TAG_CONNECTION, "$TAG; skipping stale/stopped registration retry")
+                return
+            }
+            if (wifiCallback != null && cellularCallback != null) {
+                retryAttempt = 0
+                retryDeadlineElapsedMs = 0L
+                return
+            }
+            val manager = connectivityManager ?: return
+            val now = clockMs()
+            if (now >= retryDeadlineElapsedMs) {
+                Logger.w(
+                    LOG_TAG_CONNECTION,
+                    "$TAG; registration retry window expired (attempts=$retryAttempt, wifi? ${wifiCallback != null}, cellular? ${cellularCallback != null})"
+                )
+                return
+            }
+            val outcome = registerMissingCallbacksLocked(manager, expectedGen)
+            rollbackWifi = outcome.rollbackWifi
+            managerForRollback = manager
+        }
+        unregisterSafely(managerForRollback, rollbackWifi, "rolling back wifi callback")
+    }
+
+    private fun scheduleNextRetryLocked(expectedGen: Long, nowMs: Long) {
+        val remainingMs = retryDeadlineElapsedMs - nowMs
+        if (
+            stopped ||
+            expectedGen != generation ||
+            remainingMs <= 0L ||
+            retryAttempt >= retryDelaysMs.size
+        ) {
+            Logger.w(
+                LOG_TAG_CONNECTION,
+                "$TAG; registration retry exhausted (attempts=$retryAttempt, remainingMs=$remainingMs, wifi? ${wifiCallback != null}, cellular? ${cellularCallback != null})"
+            )
+            return
+        }
+        val delayMs = min(retryDelaysMs[retryAttempt], remainingMs)
+        retryAttempt++
+        val task = Runnable { attemptRetry(expectedGen) }
+        pendingRetry = task
+        Logger.i(
+            LOG_TAG_CONNECTION,
+            "$TAG; scheduling registration retry #$retryAttempt in ${delayMs}ms (wifi? ${wifiCallback != null}, cellular? ${cellularCallback != null})"
+        )
+        retryScheduler.schedule(delayMs, task)
+    }
+
+    private fun cancelRetryLocked() {
+        pendingRetry?.let {
+            retryScheduler.cancel(it)
+            pendingRetry = null
+        }
+    }
+
+    private fun unregisterSafely(
+        manager: ConnectivityManager?,
+        cb: ConnectivityManager.NetworkCallback?,
+        label: String
+    ) {
+        if (cb == null) return
+        try {
+            manager?.unregisterNetworkCallback(cb)
+        } catch (e: Exception) {
+            Logger.w(LOG_TAG_CONNECTION, "$TAG; err $label", e)
+        }
     }
 
     /**
-     * Unregisters the network callbacks if any are active and sets the [stopped] guard
-     * so that any callback delivered after this returns (the framework does not
-     * synchronously cancel in-flight callbacks) is dropped in [dispatch].
+     * Unregisters the network callbacks if any are active, cancels any pending retry,
+     * and sets the [stopped] guard so that any callback delivered after this returns
+     * (the framework does not synchronously cancel in-flight callbacks) is dropped in
+     * [dispatch].
      */
     fun stop() {
-        // Set the guard first: any callback dispatched after this point (including
-        // those already queued on the binder thread) is dropped in dispatch().
-        stopped = true
-        val manager = connectivityManager
-        val cbs = listOfNotNull(wifiCallback, cellularCallback)
-        wifiCallback = null
-        cellularCallback = null
+        val manager: ConnectivityManager?
+        val cbs: List<ConnectivityManager.NetworkCallback>
+        synchronized(lock) {
+            // Set the guard and invalidate retry generation first: any callback dispatched
+            // or retry firing after this point is dropped cleanly.
+            stopped = true
+            generation++
+            retryAttempt = 0
+            retryDeadlineElapsedMs = 0L
+            cancelRetryLocked()
+            manager = connectivityManager
+            cbs = listOfNotNull(wifiCallback, cellularCallback)
+            wifiCallback = null
+            cellularCallback = null
+        }
         if (cbs.isEmpty()) {
             Logger.d(LOG_TAG_CONNECTION, "$TAG; stop() no-op, not started")
             return
         }
         Logger.i(LOG_TAG_CONNECTION, "$TAG; stop(), unregistering ${cbs.size} callback/s")
         for (cb in cbs) {
-            try {
-                manager?.unregisterNetworkCallback(cb)
-            } catch (e: Exception) {
-                Logger.w(LOG_TAG_CONNECTION, "$TAG; err unregistering callback", e)
-            }
+            unregisterSafely(manager, cb, "unregistering callback")
         }
         // Intentionally NOT clearing connectivityManager / wifiManager: these are
         // app-wide singletons obtained from applicationContext, so holding them is
@@ -365,5 +525,7 @@ class NetworkLifecycleObserver(
     companion object {
         private const val UNKNOWN_SSID = "<unknown ssid>"
         private const val TAG = "NetworkLifecycleObserver"
+        internal val DEFAULT_RETRY_DELAYS_MS = longArrayOf(500L, 1_000L, 2_000L, 4_000L, 8_000L)
+        internal const val DEFAULT_MAX_RETRY_WINDOW_MS = 30_000L
     }
 }

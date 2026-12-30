@@ -252,10 +252,13 @@ class GoVpnAdapter : KoinComponent {
         // addDefaultTransport(appConfig.getDefaultDns())
         // TODO: ideally the values required for transport, alg and rdns should be set in the
         // opts itself.
+        // Register enabled WireGuard proxies before slow blocklist (setRDNS) and DNS
+        // transport setup (addTransport) so early tunnel flows and DNS cert lookups
+        // do not stall waiting for missing WG proxies during startup (M33.3).
+        setWireguardTunnelModeIfNeeded()
         setRDNS(fromInit = true)
         setPlusStrategy()
         addTransport(cause)
-        setWireguardTunnelModeIfNeeded()
         setCustomProxy(opts.tunProxyMode)
         setPcapMode(appConfig.getPcapFilePath())
         setDnsAlg(cause)
@@ -1191,7 +1194,7 @@ class GoVpnAdapter : KoinComponent {
         }
     }
 
-    private suspend fun setWireguardTunnelModeIfNeeded() {
+    internal suspend fun setWireguardTunnelModeIfNeeded() {
         if (!appConfig.isWireGuardEnabled() && !WireguardManager.isAnyWgActive()) return
 
         val wgConfigs: List<Config> = WireguardManager.getActiveConfigs()
@@ -3157,7 +3160,7 @@ class GoVpnAdapter : KoinComponent {
         return null
     }
 
-    private suspend fun enableWgSearchDomains() {
+    internal suspend fun enableWgSearchDomains() {
         try {
             if (!tunnel.isConnected) {
                 Logger.w(LOG_TAG_VPN, "$TAG no tunnel, skip wg search domain setting")
