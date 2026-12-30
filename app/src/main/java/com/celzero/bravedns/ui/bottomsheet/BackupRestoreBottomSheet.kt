@@ -19,14 +19,19 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.celzero.bravedns.util.Logger
 import com.celzero.bravedns.util.Logger.LOG_TAG_BACKUP_RESTORE
 import android.app.Activity
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
@@ -43,6 +48,9 @@ import androidx.work.WorkRequest
 import com.celzero.bravedns.R
 import com.celzero.bravedns.backup.BackupAgent
 import com.celzero.bravedns.backup.BackupArchiveInspection
+import com.celzero.bravedns.backup.BackupAuthException
+import com.celzero.bravedns.backup.BackupCrypto
+import com.celzero.bravedns.backup.BackupFormatException
 import com.celzero.bravedns.backup.BackupHelper
 import com.celzero.bravedns.backup.BackupHelper.Companion.BACKUP_FILE_EXTN
 import com.celzero.bravedns.backup.BackupHelper.Companion.BACKUP_FILE_EXTN_ALPHA
@@ -51,6 +59,7 @@ import com.celzero.bravedns.backup.BackupHelper.Companion.BACKUP_FILE_NAME_DATET
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_BACKUP_PATH
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_BACKUP_URI
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_INCLUDE_WG
+import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_PASSWORD_TOKEN
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_RESTORE_PATH
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_RESTORE_URI
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_WG_RESTORE_POLICY
@@ -62,6 +71,7 @@ import com.celzero.bravedns.backup.BackupHelper.Companion.INTENT_TYPE_XZIP
 import com.celzero.bravedns.backup.BackupHelper.Companion.getBackupExportDir
 import com.celzero.bravedns.backup.BackupHelper.Companion.getBackupFileNameFromUri
 import com.celzero.bravedns.backup.BackupHelper.Companion.getFileNameFromPath
+import com.celzero.bravedns.backup.BackupUnsupportedException
 import com.celzero.bravedns.backup.RestoreAgent
 import com.celzero.bravedns.backup.WgRestorePolicy
 import com.celzero.bravedns.ui.compose.networksheets.BackupRestoreSheetState
@@ -99,6 +109,7 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
     private lateinit var restoreActivityResult: ActivityResultLauncher<Intent>
     private var restoreRestartScheduled: Boolean = false
     private var includeWireGuard: Boolean = true
+    private var pendingBackupPasswordToken: String? = null
 
     companion object {
         private const val KEY_INCLUDE_WIREGUARD = "include_wireguard"
@@ -143,6 +154,12 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
     override fun onDestroyView() {
         super.onDestroyView()
         _binding = null
+    }
+
+    override fun onDestroy() {
+        BackupCrypto.clearPendingPassword(pendingBackupPasswordToken)
+        pendingBackupPasswordToken = null
+        super.onDestroy()
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -503,9 +520,13 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
                         viewLifecycleOwner.lifecycleScope.launch { startBackupProcess(backupFileUri) }
                     }
                     Activity.RESULT_CANCELED -> {
+                        BackupCrypto.clearPendingPassword(pendingBackupPasswordToken)
+                        pendingBackupPasswordToken = null
                         Logger.d(LOG_TAG_BACKUP_RESTORE, "backup file picker canceled by user")
                     }
                     else -> {
+                        BackupCrypto.clearPendingPassword(pendingBackupPasswordToken)
+                        pendingBackupPasswordToken = null
                         showBackupFailureDialog()
                     }
                 }
@@ -610,24 +631,204 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
 
             if (!isAdded) return@launch
 
-            if (inspection.wgExcluded) {
-                if (localWgCount > 0) {
-                    Utilities.showToastUiCentered(
-                        requireContext(),
-                        getString(R.string.brbs_wg_restore_auto_preserved),
-                        Toast.LENGTH_LONG
-                    )
-                }
-                enqueueRestoreWorker(fileUri, filePath, WgRestorePolicy.KEEP_CURRENT)
-            } else if (localWgCount == 0) {
-                enqueueRestoreWorker(fileUri, filePath, WgRestorePolicy.REPLACE)
+            if (inspection.isEncrypted) {
+                showRestorePasswordDialog(fileUri, filePath)
             } else {
-                showWgRestorePolicyDialog(fileUri, filePath)
+                routeRestoreByInspection(fileUri, filePath, inspection, localWgCount, passwordToken = null)
             }
         }
     }
 
-    private fun showWgRestorePolicyDialog(fileUri: Uri?, filePath: String?) {
+    private fun routeRestoreByInspection(
+        fileUri: Uri?,
+        filePath: String?,
+        inspection: BackupArchiveInspection,
+        localWgCount: Int,
+        passwordToken: String?
+    ) {
+        if (!isAdded || _binding == null) {
+            BackupCrypto.clearPendingPassword(passwordToken)
+            return
+        }
+        if (inspection.wgExcluded) {
+            if (localWgCount > 0) {
+                Utilities.showToastUiCentered(
+                    requireContext(),
+                    getString(R.string.brbs_wg_restore_auto_preserved),
+                    Toast.LENGTH_LONG
+                )
+            }
+            enqueueRestoreWorker(fileUri, filePath, WgRestorePolicy.KEEP_CURRENT, passwordToken)
+        } else if (localWgCount == 0) {
+            enqueueRestoreWorker(fileUri, filePath, WgRestorePolicy.REPLACE, passwordToken)
+        } else {
+            showWgRestorePolicyDialog(fileUri, filePath, passwordToken)
+        }
+    }
+
+    private fun readEditTextChars(editText: EditText): CharArray {
+        val len = editText.length()
+        val chars = CharArray(len)
+        editText.text?.getChars(0, len, chars, 0)
+        return chars
+    }
+
+    private fun showRestorePasswordDialog(fileUri: Uri?, filePath: String?) {
+        if (!isAdded) return
+        val ctx = requireContext()
+        val padH = (24 * ctx.resources.displayMetrics.density).toInt()
+        val padV = (8 * ctx.resources.displayMetrics.density).toInt()
+        val container = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padH, padV, padH, 0)
+        }
+        val passwordInput = EditText(ctx).apply {
+            hint = getString(R.string.brbs_restore_password_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        container.addView(passwordInput)
+
+        val dialog = MaterialAlertDialogBuilder(ctx, R.style.App_Dialog_NoDim)
+            .setTitle(R.string.brbs_restore_password_title)
+            .setMessage(R.string.brbs_restore_password_message)
+            .setView(container)
+            .setPositiveButton(R.string.brbs_restore_dialog_positive, null)
+            .setNegativeButton(R.string.lbl_cancel) { d, _ -> d.dismiss() }
+            .setCancelable(true)
+            .create()
+
+        dialog.setOnShowListener {
+            val positiveBtn = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+            val negativeBtn = dialog.getButton(DialogInterface.BUTTON_NEGATIVE)
+            positiveBtn.setOnClickListener {
+                if (!isAdded || _binding == null) {
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
+                val pw = readEditTextChars(passwordInput)
+                if (pw.isEmpty()) {
+                    passwordInput.error = getString(R.string.brbs_password_required_err)
+                    return@setOnClickListener
+                }
+                passwordInput.error = null
+                positiveBtn.isEnabled = false
+                negativeBtn.isEnabled = false
+                passwordInput.isEnabled = false
+
+                val appContext = ctx.applicationContext
+                viewLifecycleOwner.lifecycleScope.launch {
+                    val outcome = try {
+                        withContext(Dispatchers.IO) {
+                            verifyAndInspectEncryptedBackup(appContext, fileUri, filePath, pw)
+                        }
+                    } catch (e: CancellationException) {
+                        pw.fill('\u0000')
+                        throw e
+                    }
+                    if (!isAdded || _binding == null) {
+                        pw.fill('\u0000')
+                        return@launch
+                    }
+                    when (outcome) {
+                        is EncryptedInspectResult.Success -> {
+                            val token = try {
+                                BackupCrypto.storePendingPassword(
+                                    BackupCrypto.PasswordPurpose.RESTORE,
+                                    pw
+                                )
+                            } finally {
+                                pw.fill('\u0000')
+                            }
+                            dialog.dismiss()
+                            routeRestoreByInspection(
+                                fileUri,
+                                filePath,
+                                outcome.inspection,
+                                outcome.localWgCount,
+                                token
+                            )
+                        }
+                        is EncryptedInspectResult.Error -> {
+                            pw.fill('\u0000')
+                            positiveBtn.isEnabled = true
+                            negativeBtn.isEnabled = true
+                            passwordInput.isEnabled = true
+                            passwordInput.error = getString(outcome.messageRes)
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private sealed class EncryptedInspectResult {
+        data class Success(
+            val inspection: BackupArchiveInspection,
+            val localWgCount: Int
+        ) : EncryptedInspectResult()
+
+        data class Error(val messageRes: Int) : EncryptedInspectResult()
+    }
+
+    private suspend fun verifyAndInspectEncryptedBackup(
+        appContext: android.content.Context,
+        fileUri: Uri?,
+        filePath: String?,
+        password: CharArray
+    ): EncryptedInspectResult {
+        val tempFile = File.createTempFile("rbk_inspect_", ".rbk", appContext.cacheDir)
+        return try {
+            val stream = when {
+                fileUri != null -> appContext.contentResolver.openInputStream(fileUri)
+                !filePath.isNullOrEmpty() -> FileInputStream(filePath)
+                else -> null
+            } ?: return EncryptedInspectResult.Error(R.string.brbs_err_invalid_input)
+
+            stream.use { input ->
+                BackupCrypto.decryptToFile(input, tempFile, password)
+            }
+            val inspection = FileInputStream(tempFile).use { decrypted ->
+                BackupHelper.inspectBackupArchive(decrypted)
+            }
+            val wgCount = try {
+                WireguardManager.getAllMappingsFromDb().size
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                WireguardManager.getAllMappings().size
+            }
+            EncryptedInspectResult.Success(inspection, wgCount)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: BackupUnsupportedException) {
+            Logger.w(LOG_TAG_BACKUP_RESTORE, "unsupported encrypted backup: ${e.message}")
+            EncryptedInspectResult.Error(R.string.brbs_err_unsupported_encryption)
+        } catch (e: BackupAuthException) {
+            Logger.w(LOG_TAG_BACKUP_RESTORE, "wrong password or tampered backup: ${e.message}")
+            EncryptedInspectResult.Error(R.string.brbs_err_decrypt_failed)
+        } catch (e: BackupFormatException) {
+            Logger.w(LOG_TAG_BACKUP_RESTORE, "invalid encrypted backup format: ${e.message}")
+            EncryptedInspectResult.Error(R.string.brbs_err_decrypt_failed)
+        } catch (e: Exception) {
+            Logger.w(LOG_TAG_BACKUP_RESTORE, "err verifying encrypted backup: ${e.message}")
+            val res = if (BackupHelper.isStorageFullError(e)) {
+                R.string.brbs_err_storage_full
+            } else {
+                R.string.brbs_err_decrypt_failed
+            }
+            EncryptedInspectResult.Error(res)
+        } finally {
+            BackupHelper.deleteResidue(tempFile)
+        }
+    }
+
+    private fun showWgRestorePolicyDialog(
+        fileUri: Uri?,
+        filePath: String?,
+        passwordToken: String? = null
+    ) {
         val options = arrayOf(
             getString(R.string.brbs_wg_restore_policy_replace),
             getString(R.string.brbs_wg_restore_policy_keep),
@@ -639,24 +840,39 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
             WgRestorePolicy.MERGE_INACTIVE
         )
         var selectedIndex = 2
+        var handedOff = false
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.brbs_wg_restore_policy_title)
             .setSingleChoiceItems(options, selectedIndex) { _, which ->
                 selectedIndex = which
             }
             .setPositiveButton(R.string.brbs_restore_dialog_positive) { _, _ ->
-                enqueueRestoreWorker(fileUri, filePath, policies[selectedIndex])
+                handedOff = true
+                enqueueRestoreWorker(fileUri, filePath, policies[selectedIndex], passwordToken)
             }
             .setNegativeButton(R.string.lbl_cancel) { dialog, _ ->
                 dialog.dismiss()
             }
+            .setOnDismissListener {
+                if (!handedOff) {
+                    BackupCrypto.clearPendingPassword(passwordToken)
+                }
+            }
             .show()
     }
 
-    private fun enqueueRestoreWorker(fileUri: Uri?, filePath: String?, policy: WgRestorePolicy) {
-        if (!isAdded || _binding == null) return
+    private fun enqueueRestoreWorker(
+        fileUri: Uri?,
+        filePath: String?,
+        policy: WgRestorePolicy,
+        passwordToken: String? = null
+    ) {
+        if (!isAdded || _binding == null) {
+            BackupCrypto.clearPendingPassword(passwordToken)
+            return
+        }
         viewLifecycleOwner.lifecycleScope.launch {
-            Logger.i(LOG_TAG_BACKUP_RESTORE, "invoke worker to initiate the restore process (policy=$policy)")
+            Logger.i(LOG_TAG_BACKUP_RESTORE, "invoke worker to initiate the restore process (policy=$policy, encrypted=${!passwordToken.isNullOrEmpty()})")
             val data = Data.Builder()
             if (fileUri != null) {
                 data.putString(DATA_BUILDER_RESTORE_URI, fileUri.toString())
@@ -664,6 +880,9 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
                 data.putString(DATA_BUILDER_RESTORE_PATH, filePath)
             }
             data.putString(DATA_BUILDER_WG_RESTORE_POLICY, policy.name)
+            if (!passwordToken.isNullOrEmpty()) {
+                data.putString(DATA_BUILDER_PASSWORD_TOKEN, passwordToken)
+            }
 
             val importWorker =
                 OneTimeWorkRequestBuilder<RestoreAgent>()
@@ -676,6 +895,7 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
                     .addTag(RestoreAgent.TAG)
                     .build()
             if (!enqueueUniqueBackupRestoreWork(importWorker)) {
+                BackupCrypto.clearPendingPassword(passwordToken)
                 return@launch
             }
             if (!isAdded || _binding == null) return@launch
@@ -688,7 +908,10 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
     // returns true only when the work request was actually enqueued; callers use this
     // to decide whether to show the submission toast
     private suspend fun startBackupProcess(backupUri: Uri?, backupPath: String? = null): Boolean {
+        val passwordToken = pendingBackupPasswordToken
+        pendingBackupPasswordToken = null
         if (backupUri == null && backupPath == null) {
+            BackupCrypto.clearPendingPassword(passwordToken)
             Logger.w(
                 LOG_TAG_BACKUP_RESTORE,
                 "uri received from activity result is null, cancel backup process"
@@ -697,12 +920,19 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
             return false
         }
 
-        val appContext = context?.applicationContext ?: return false
+        val appContext = context?.applicationContext ?: run {
+            BackupCrypto.clearPendingPassword(passwordToken)
+            return false
+        }
         val active = withContext(Dispatchers.IO) {
             BackupHelper.isBackupRestoreActive(appContext)
         }
-        if (!isAdded || _binding == null) return false
+        if (!isAdded || _binding == null) {
+            BackupCrypto.clearPendingPassword(passwordToken)
+            return false
+        }
         if (active) {
+            BackupCrypto.clearPendingPassword(passwordToken)
             Logger.w(LOG_TAG_BACKUP_RESTORE, "backup/restore already active, dropping backup")
             Utilities.showToastUiCentered(
                 appContext,
@@ -712,7 +942,7 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
             return false
         }
 
-        Logger.i(LOG_TAG_BACKUP_RESTORE, "invoke worker to initiate the backup process")
+        Logger.i(LOG_TAG_BACKUP_RESTORE, "invoke worker to initiate the backup process (encrypted=${!passwordToken.isNullOrEmpty()})")
         val includeLogs = _binding?.brbsIncludeLogsSwitch?.isChecked ?: false
         val data = Data.Builder()
         data.putBoolean(DATA_INCLUDE_LOGS, includeLogs)
@@ -723,6 +953,9 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
             data.putString(DATA_BUILDER_BACKUP_PATH, backupPath)
         }
         data.putBoolean(DATA_BUILDER_INCLUDE_WG, includeWireGuard)
+        if (!passwordToken.isNullOrEmpty()) {
+            data.putString(DATA_BUILDER_PASSWORD_TOKEN, passwordToken)
+        }
         val downloadWatcher =
             OneTimeWorkRequestBuilder<BackupAgent>()
                 .setInputData(data.build())
@@ -734,6 +967,7 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
                 .addTag(BackupAgent.TAG)
                 .build()
         if (!enqueueUniqueBackupRestoreWork(downloadWatcher)) {
+            BackupCrypto.clearPendingPassword(passwordToken)
             return false
         }
         if (!isAdded || _binding == null) return false
@@ -872,18 +1106,77 @@ class BackupRestoreBottomSheet : BaseBottomSheetDialogFragment() {
     }
 
     private fun showBackupDialog() {
-        val builder = WgAlertDialogBuilder(requireContext(), R.style.App_Dialog_NoDim)
-        builder.setTitle(R.string.brbs_backup_dialog_title)
-        builder.setMessage(R.string.brbs_backup_dialog_message)
-        builder.setPositiveButton(getString(R.string.brbs_backup_dialog_positive)) { _, _ ->
-            backup()
+        val ctx = requireContext()
+        val padH = (24 * ctx.resources.displayMetrics.density).toInt()
+        val padV = (8 * ctx.resources.displayMetrics.density).toInt()
+        val container = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padH, padV, padH, 0)
         }
-
-        builder.setNegativeButton(getString(R.string.lbl_cancel)) { _, _ ->
-            // no-op
+        val noteView = TextView(ctx).apply {
+            text = getString(
+                if (includeWireGuard) R.string.brbs_backup_password_wg_note
+                else R.string.brbs_backup_password_note
+            )
+            setPadding(0, 0, 0, padV)
         }
+        val passwordInput = EditText(ctx).apply {
+            hint = getString(R.string.brbs_backup_password_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        val confirmInput = EditText(ctx).apply {
+            hint = getString(R.string.brbs_backup_password_confirm_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        container.addView(noteView)
+        container.addView(passwordInput)
+        container.addView(confirmInput)
 
-        builder.setCancelable(true)
-        builder.create().show()
+        val dialog = MaterialAlertDialogBuilder(ctx, R.style.App_Dialog_NoDim)
+            .setTitle(R.string.brbs_backup_dialog_title)
+            .setMessage(R.string.brbs_backup_dialog_message)
+            .setView(container)
+            .setPositiveButton(R.string.brbs_backup_dialog_positive, null)
+            .setNegativeButton(R.string.lbl_cancel) { d, _ ->
+                BackupCrypto.clearPendingPassword(pendingBackupPasswordToken)
+                pendingBackupPasswordToken = null
+                d.dismiss()
+            }
+            .setCancelable(true)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val pw = readEditTextChars(passwordInput)
+                val confirm = readEditTextChars(confirmInput)
+                try {
+                    if (pw.isNotEmpty() || confirm.isNotEmpty()) {
+                        if (!pw.contentEquals(confirm)) {
+                            confirmInput.error = getString(R.string.brbs_password_mismatch)
+                            return@setOnClickListener
+                        }
+                        confirmInput.error = null
+                        BackupCrypto.clearPendingPassword(pendingBackupPasswordToken)
+                        pendingBackupPasswordToken =
+                            BackupCrypto.storePendingPassword(
+                                BackupCrypto.PasswordPurpose.BACKUP,
+                                pw
+                            )
+                    } else {
+                        confirmInput.error = null
+                        BackupCrypto.clearPendingPassword(pendingBackupPasswordToken)
+                        pendingBackupPasswordToken = null
+                    }
+                    dialog.dismiss()
+                    backup()
+                } finally {
+                    pw.fill('\u0000')
+                    confirm.fill('\u0000')
+                }
+            }
+        }
+        dialog.show()
     }
 }
