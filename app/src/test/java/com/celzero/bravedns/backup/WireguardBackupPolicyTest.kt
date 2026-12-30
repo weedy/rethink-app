@@ -148,6 +148,9 @@ class WireguardBackupPolicyTest {
 
     @Before
     fun setUp() {
+        BackupHelper.isRestoreDbSwapInProgress = false
+        BackupHelper.isRestoreRestartPending = false
+        BackupHelper.isRestoreRestartScheduled = false
         context = RuntimeEnvironment.getApplication()
         activeFilesDir = context.filesDir
         clearWgDirs()
@@ -245,6 +248,8 @@ class WireguardBackupPolicyTest {
     @After
     fun tearDown() {
         BackupHelper.isRestoreDbSwapInProgress = false
+        BackupHelper.isRestoreRestartPending = false
+        BackupHelper.isRestoreRestartScheduled = false
         try {
             WireguardManager::class.java.getDeclaredField("lastAddedConfigId").apply {
                 isAccessible = true
