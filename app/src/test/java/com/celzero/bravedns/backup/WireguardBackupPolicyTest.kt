@@ -148,6 +148,9 @@ class WireguardBackupPolicyTest {
 
     @Before
     fun setUp() {
+        BackupHelper.isRestoreDbSwapInProgress = false
+        BackupHelper.isRestoreRestartPending = false
+        BackupHelper.isRestoreRestartScheduled = false
         context = RuntimeEnvironment.getApplication()
         activeFilesDir = context.filesDir
         clearWgDirs()
@@ -245,6 +248,8 @@ class WireguardBackupPolicyTest {
     @After
     fun tearDown() {
         BackupHelper.isRestoreDbSwapInProgress = false
+        BackupHelper.isRestoreRestartPending = false
+        BackupHelper.isRestoreRestartScheduled = false
         try {
             WireguardManager::class.java.getDeclaredField("lastAddedConfigId").apply {
                 isAccessible = true
@@ -3011,7 +3016,7 @@ class WireguardBackupPolicyTest {
     }
 
     @Test
-    fun `RestoreAgent rolls back DB and cleans staged dirs when exception or cancellation thrown after dbSwapAttempted`() = runBlocking {
+    fun `RestoreAgent prefs throw rollback`() = runBlocking {
         val liveWgDir = File(context.filesDir, BackupHelper.BACKUP_WG_DIR).apply { mkdirs() }
         File(liveWgDir, "wg1.conf").writeText(confKeyA_PeerB)
         val localCfg = makeWgConfig(id = 1, name = "LocalTunnel", isActive = true)
