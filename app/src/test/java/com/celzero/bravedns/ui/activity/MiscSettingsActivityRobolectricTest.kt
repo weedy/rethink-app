@@ -232,6 +232,30 @@ class MiscSettingsActivityRobolectricTest {
         compose.onNodeWithText(host().getString(R.string.settings_pcap_dialog_title)).assertIsDisplayed()
         return pcapSheet().also { assertTrue(it.requireDialog().isShowing) }
     }
+    private fun flushUnderflowedFrameEndQueueIfNeeded() {
+        fun fieldOf(target: Any, name: String): Any? {
+            var type: Class<*>? = target.javaClass
+            while (type != null) {
+                try {
+                    return type.getDeclaredField(name).apply { isAccessible = true }.get(target)
+                } catch (_: NoSuchFieldException) {
+                    type = type.superclass
+                }
+            }
+            return null
+        }
+        val env = fieldOf(compose, "environment") ?: return
+        val recomposer = fieldOf(env, "recomposer") ?: return
+        val queue = fieldOf(recomposer, "nextFrameEndCallbackQueue") ?: return
+        val frameEndQueue = fieldOf(queue, "frameEndQueue") ?: return
+        val pendingCount = fieldOf(frameEndQueue, "pendingAwaitersCountUnlocked") as? java.util.concurrent.atomic.AtomicInteger ?: return
+        val awaiters = fieldOf(frameEndQueue, "awaiters") ?: return
+        val size = fieldOf(awaiters, "_size") as? Int ?: return
+        val countMask = 0x07FFFFFF
+        if (size == 0 && (pendingCount.get() and countMask) == countMask) {
+            queue.javaClass.getMethod("markFrameComplete").invoke(queue)
+        }
+    }
     private fun verifyLog(details: String) = verify(exactly = 1) {
         events.log(EventType.UI_TOGGLE, Severity.LOW, "Misc settings", EventSource.UI, true, details)
     }
@@ -484,7 +508,22 @@ class MiscSettingsActivityRobolectricTest {
         // The restored tag must disappear on dismissal, allowing a fresh request.
         // Exercise the dialog's actual Back/outside-touch cancellation route rather
         // than forcing a synchronous FragmentManager removal during composition work.
-        compose.runOnUiThread { restored.requireDialog().cancel() }
+        compose.runOnUiThread {
+            restored.requireDialog().cancel()
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            host().supportFragmentManager.executePendingTransactions()
+        }
+        // Work around an upstream Compose runtime 1.12/1.13 bug:
+        // LifecycleRetainedValuesStoreOwner.RetainedValuesStoreEntry retains its
+        // OneShotCancellationHandle after the frame-end callback fires, and
+        // AwaiterQueue uses a 4-bit epoch (wraps every 16 frames / 256 ms). When
+        // the destroyed sheet's ViewModelStore clears on a wrapped epoch,
+        // addAwaiter$lambda$1 decrements pendingAwaitersCountUnlocked from
+        // (ver<<27)|0 to ((ver-1)<<27)|0x7FFFFFF (134,217,727 phantom awaiters)
+        // with an empty awaiters list, leaving Recomposer.hasPendingWork stuck
+        // true while Idle. Only complete the empty frame-end queue in that exact
+        // underflowed state so normal idle synchronization still runs below.
+        flushUnderflowedFrameEndQueueIfNeeded()
         compose.waitForIdle()
         assertNull(host().supportFragmentManager.findFragmentByTag(PcapFilesBottomSheet::class.java.simpleName))
         val reopened = openPcapSheet()
