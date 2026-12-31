@@ -29,6 +29,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.celzero.bravedns.backup.BackupHelper.Companion.BACKUP_WG_DIR
+import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_PASSWORD_TOKEN
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_RESTORE_PATH
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_RESTORE_URI
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_WG_RESTORE_POLICY
@@ -37,17 +38,21 @@ import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_LOGS_SKIPPED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_APP_DB_MIGRATION_FAILED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_CORRUPT_APP_DB
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_DB_SWAP_FAILED
+import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_DECRYPT_FAILED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_INVALID_INPUT
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_MISSING_APP_DB
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_NEWER_BACKUP
+import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_PASSWORD_REQUIRED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_PREFS_FAILED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_STORAGE_FULL
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_UNKNOWN
+import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_UNSUPPORTED_ENCRYPTION
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_UNSUPPORTED_VERSION
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_UNZIP_FAILED
 import com.celzero.bravedns.backup.BackupHelper.Companion.METADATA_FILENAME
 import com.celzero.bravedns.backup.BackupHelper.Companion.PREF_PENDING_POST_RESTORE
 import com.celzero.bravedns.backup.BackupHelper.Companion.SHARED_PREFS_BACKUP_FILE_NAME
+import com.celzero.bravedns.backup.BackupHelper.Companion.TEMP_DECRYPTED_FILE_NAME
 import com.celzero.bravedns.backup.BackupHelper.Companion.TEMP_WG_DIR
 import com.celzero.bravedns.backup.BackupHelper.Companion.VERSION
 import com.celzero.bravedns.backup.BackupHelper.Companion.WG_RESTORE_MANIFEST_FILE
@@ -76,6 +81,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.koin.core.context.GlobalContext
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -255,16 +261,36 @@ class RestoreAgent(val context: Context, workerParams: WorkerParameters) :
         val restorePath = inputData.getString(DATA_BUILDER_RESTORE_PATH)
         val requestedPolicy =
             WgRestorePolicy.fromName(inputData.getString(DATA_BUILDER_WG_RESTORE_POLICY))
+        val passwordToken = inputData.getString(DATA_BUILDER_PASSWORD_TOKEN)
         if (restoreUri == null && restorePath == null) {
+            BackupCrypto.clearPendingPassword(passwordToken)
             Logger.w(LOG_TAG_BACKUP_RESTORE, "restore uri and path are null, return failure")
             return@withContext Result.failure(workDataOf(DATA_ERROR_REASON to ERR_INVALID_INPUT))
         }
 
+        // Consume one-shot password from in-memory registry; if process died between UI prompt
+        // and worker execution, fail gracefully instead of hanging or crashing.
+        val password: CharArray? = if (!passwordToken.isNullOrEmpty()) {
+            BackupCrypto.consumePendingPassword(passwordToken, BackupCrypto.PasswordPurpose.RESTORE)
+                ?: run {
+                    Logger.w(LOG_TAG_BACKUP_RESTORE, "restore password token missing or expired")
+                    return@withContext Result.failure(
+                        workDataOf(DATA_ERROR_REASON to ERR_PASSWORD_REQUIRED)
+                    )
+                }
+        } else {
+            null
+        }
+
         Logger.d(
             LOG_TAG_BACKUP_RESTORE,
-            "begin restore process with file uri: $restoreUri, path: $restorePath, policy: $requestedPolicy"
+            "begin restore process with file uri: $restoreUri, path: $restorePath, policy: $requestedPolicy, hasPassword: ${password != null}"
         )
-        val result = startRestore(restoreUri, restorePath, requestedPolicy)
+        val result = try {
+            startRestore(restoreUri, restorePath, requestedPolicy, password)
+        } finally {
+            password?.fill('\u0000')
+        }
 
         Logger.i(
             LOG_TAG_BACKUP_RESTORE,
@@ -280,7 +306,8 @@ class RestoreAgent(val context: Context, workerParams: WorkerParameters) :
     private suspend fun startRestore(
         importUri: Uri?,
         importPath: String? = null,
-        requestedPolicy: WgRestorePolicy = WgRestorePolicy.REPLACE
+        requestedPolicy: WgRestorePolicy = WgRestorePolicy.REPLACE,
+        password: CharArray? = null
     ): Boolean {
         lastErrorReason = ERR_UNKNOWN
         logsSkipped = false
@@ -290,7 +317,7 @@ class RestoreAgent(val context: Context, workerParams: WorkerParameters) :
         VpnController.stopAwait("bkup", context)
         var restored = false
         try {
-            restored = doRestore(importUri, importPath, requestedPolicy)
+            restored = doRestore(importUri, importPath, requestedPolicy, password)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -316,7 +343,8 @@ class RestoreAgent(val context: Context, workerParams: WorkerParameters) :
     internal suspend fun doRestore(
         importUri: Uri?,
         importPath: String?,
-        requestedPolicy: WgRestorePolicy = WgRestorePolicy.REPLACE
+        requestedPolicy: WgRestorePolicy = WgRestorePolicy.REPLACE,
+        password: CharArray? = null
     ): Boolean {
         lastProbeOneTimeCount = 0
         closedLiveDbsForRestore = false
@@ -334,22 +362,12 @@ class RestoreAgent(val context: Context, workerParams: WorkerParameters) :
         Logger.d(LOG_TAG_BACKUP_RESTORE, "restore process, temp file dir: ${tempDir.path}")
 
         try {
-            var unzipped = false
-            if (importPath != null) {
-                FileInputStream(File(importPath)).use { input ->
-                    unzipped = unzip(input, tempDir.path)
-                }
-            } else {
-                context.contentResolver.openInputStream(importUri ?: run {
-                    lastErrorReason = ERR_INVALID_INPUT
-                    return false
-                })?.use { input ->
-                    unzipped = unzip(input, tempDir.path)
-                }
-            }
+            val unzipped = extractBackupArchive(importUri, importPath, tempDir, password)
             if (!unzipped) {
-                Logger.w(LOG_TAG_BACKUP_RESTORE, "failed to unzip the backup into ${tempDir.path}")
-                lastErrorReason = ERR_UNZIP_FAILED
+                if (lastErrorReason == ERR_UNKNOWN) {
+                    lastErrorReason = ERR_UNZIP_FAILED
+                }
+                Logger.w(LOG_TAG_BACKUP_RESTORE, "failed to unzip the backup into ${tempDir.path} (reason=$lastErrorReason)")
                 return false
             }
 
@@ -520,6 +538,79 @@ class RestoreAgent(val context: Context, workerParams: WorkerParameters) :
             }
         } finally {
             deleteRecursive(tempDir)
+        }
+    }
+
+    private fun extractBackupArchive(
+        importUri: Uri?,
+        importPath: String?,
+        tempDir: File,
+        password: CharArray?
+    ): Boolean {
+        val rawStream: InputStream = when {
+            importPath != null -> FileInputStream(File(importPath))
+            importUri != null -> context.contentResolver.openInputStream(importUri) ?: run {
+                lastErrorReason = ERR_INVALID_INPUT
+                return false
+            }
+            else -> {
+                lastErrorReason = ERR_INVALID_INPUT
+                return false
+            }
+        }
+        val tempDecryptedFile = File(tempDir, TEMP_DECRYPTED_FILE_NAME)
+        return try {
+            BufferedInputStream(rawStream).use { buffered ->
+                buffered.mark(BackupCrypto.MAGIC.size)
+                val magicBuf = ByteArray(BackupCrypto.MAGIC.size)
+                val magicRead = BackupCrypto.readUpTo(buffered, magicBuf)
+                buffered.reset()
+                if (magicRead == BackupCrypto.MAGIC.size && BackupCrypto.isEncryptedBackup(magicBuf)) {
+                    if (password == null || password.isEmpty()) {
+                        lastErrorReason = ERR_PASSWORD_REQUIRED
+                        return false
+                    }
+                    // Decrypt completely and verify the full GCM tag BEFORE reading or unzipping any bytes.
+                    try {
+                        BackupCrypto.decryptToFile(buffered, tempDecryptedFile, password)
+                    } catch (e: BackupMissingPasswordException) {
+                        lastErrorReason = ERR_PASSWORD_REQUIRED
+                        Logger.w(LOG_TAG_BACKUP_RESTORE, "missing password for encrypted backup: ${e.message}")
+                        return false
+                    } catch (e: BackupUnsupportedException) {
+                        lastErrorReason = ERR_UNSUPPORTED_ENCRYPTION
+                        Logger.w(LOG_TAG_BACKUP_RESTORE, "unsupported encrypted backup: ${e.message}")
+                        return false
+                    } catch (e: BackupAuthException) {
+                        lastErrorReason = ERR_DECRYPT_FAILED
+                        Logger.w(LOG_TAG_BACKUP_RESTORE, "encrypted backup auth failed: ${e.message}")
+                        return false
+                    } catch (e: BackupFormatException) {
+                        lastErrorReason = ERR_DECRYPT_FAILED
+                        Logger.w(LOG_TAG_BACKUP_RESTORE, "malformed encrypted backup: ${e.message}")
+                        return false
+                    } catch (e: BackupCryptoException) {
+                        lastErrorReason = ERR_DECRYPT_FAILED
+                        Logger.w(LOG_TAG_BACKUP_RESTORE, "encrypted backup decrypt failed: ${e.message}")
+                        return false
+                    } catch (e: Exception) {
+                        lastErrorReason = if (isStorageFullError(e)) ERR_STORAGE_FULL else ERR_DECRYPT_FAILED
+                        Logger.w(LOG_TAG_BACKUP_RESTORE, "io error decrypting backup: ${e.message}", e)
+                        return false
+                    }
+                    FileInputStream(tempDecryptedFile).use { decryptedIn ->
+                        val ok = unzip(decryptedIn, tempDir.path)
+                        if (!ok) lastErrorReason = ERR_UNZIP_FAILED
+                        ok
+                    }
+                } else {
+                    val ok = unzip(buffered, tempDir.path)
+                    if (!ok) lastErrorReason = ERR_UNZIP_FAILED
+                    ok
+                }
+            }
+        } finally {
+            BackupHelper.deleteResidue(tempDecryptedFile)
         }
     }
 

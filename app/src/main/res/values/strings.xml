@@ -1832,6 +1832,19 @@
     <string name="brbs_wg_restore_policy_keep" translatable="true">Keep current profiles</string>
     <string name="brbs_wg_restore_policy_merge" translatable="true">Merge backup as inactive</string>
     <string name="brbs_wg_restore_auto_preserved" translatable="true">Backup excludes WireGuard; keeping current profiles</string>
+    <string name="brbs_backup_password_note" translatable="true">Leave password blank for an unencrypted backup.</string>
+    <string name="brbs_backup_password_wg_note" translatable="true">Optional: set a password to encrypt WireGuard private keys and settings with AES-256-GCM. Leave blank for an unencrypted backup.</string>
+    <string name="brbs_backup_password_hint" translatable="true">Password (optional)</string>
+    <string name="brbs_backup_password_confirm_hint" translatable="true">Confirm password</string>
+    <string name="brbs_restore_password_title" translatable="true">Encrypted backup</string>
+    <string name="brbs_restore_password_message" translatable="true">Enter the password used to encrypt this backup file.</string>
+    <string name="brbs_restore_password_hint" translatable="true">Password</string>
+    <string name="brbs_password_mismatch" translatable="true">Passwords do not match.</string>
+    <string name="brbs_password_required_err" translatable="true">Password is required for this encrypted backup.</string>
+    <string name="brbs_err_password_required" translatable="true">A password is required to complete this encrypted backup or restore. Please try again.</string>
+    <string name="brbs_err_decrypt_failed" translatable="true">Wrong password or corrupted encrypted backup. Your current settings were not changed.</string>
+    <string name="brbs_err_unsupported_encryption" translatable="true">This encrypted backup uses a format or key derivation algorithm not supported on this device.</string>
+    <string name="brbs_err_backup_encrypt_failed" translatable="true">Could not encrypt the backup file.</string>
 
     <!-- Rethink simple view -->
     <string name="rsv_blocklist_count_text" description="This label will appear in rethink configure simple view screen which shows number of blocklists for each category" translatable="true">%1$s blocklists</string>
