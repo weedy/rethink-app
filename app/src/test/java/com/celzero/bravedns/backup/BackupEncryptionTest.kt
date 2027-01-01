@@ -401,7 +401,7 @@ class BackupEncryptionTest {
         mockkObject(VpnController)
         every { VpnController.hasTunnel() } returns false
         coEvery { VpnController.stopAwait(any(), any(), any()) } returns Unit
-        every { VpnController.start(any(), any()) } returns true
+        every { VpnController.start(any(), any()) } returns Unit
 
         val plainZip = writeZipFile(
             File(workDir, "worker_src.rbk"),
