@@ -252,6 +252,12 @@ class GoVpnAdapter : KoinComponent {
         // addDefaultTransport(appConfig.getDefaultDns())
         // TODO: ideally the values required for transport, alg and rdns should be set in the
         // opts itself.
+        // Apply global WireGuard engine flags before creating any WireGuard proxy so
+        // firestack's makeWgTun() observes them when initializing immutable gVisor stack
+        // options (notably Stack.HandleLocal = !settings.ExperimentalWireGuard).
+        setExperimentalWireGuardSettings(recreateActiveWgProxies = false)
+        setFloodWgMode()
+        enableWgSearchDomains()
         // Register enabled WireGuard proxies before slow blocklist (setRDNS) and DNS
         // transport setup (addTransport) so early tunnel flows and DNS cert lookups
         // do not stall waiting for missing WG proxies during startup (M33.3).
@@ -266,12 +272,9 @@ class GoVpnAdapter : KoinComponent {
         setDialStrategy()
         setTransparency()
         undelegatedDomains()
-        setExperimentalWireGuardSettings()
         setAutoDialsParallel()
         setAutoMode()
-        setFloodWgMode()
         onLowMemory()
-        enableWgSearchDomains()
         // Plus do not throw exception if the dns is not added, so check the status for client err
         val plusDnsStatus = getDnsStatus(Backend.Plus)
         if (plusDnsStatus == null || plusDnsStatus == Transaction.Status.CLIENT_ERROR.id) {
@@ -4753,7 +4756,10 @@ class GoVpnAdapter : KoinComponent {
         }
     }
 
-    suspend fun setExperimentalWireGuardSettings(value: Boolean = persistentState.nwEngExperimentalFeatures) {
+    suspend fun setExperimentalWireGuardSettings(
+        value: Boolean = persistentState.nwEngExperimentalFeatures,
+        recreateActiveWgProxies: Boolean = true
+    ) {
         if (!tunnel.isConnected) {
             Logger.e(LOG_TAG_VPN, "$TAG no tunnel, skip set experimental settings")
             return
@@ -4761,14 +4767,20 @@ class GoVpnAdapter : KoinComponent {
         try {
             // modified from overall experimental settings to only wireguard experimental settings
             Intra.experimentalWireGuard(value)
-            // refresh proxies on experimental settings change (required for wireguard)
-            //refreshOrReAddProxies()
             Logger.i(LOG_TAG_VPN, "$TAG set experimental settings: $value")
             logEvent(
                 Severity.LOW,
                 "Set experimental settings",
                 "Set experimental settings to $value"
             )
+            // On a live toggle, existing WireGuard tunnels must be destroyed and recreated.
+            // Upstream firestack's makeWgTun() sets gVisor's immutable Stack.HandleLocal to
+            // !settings.ExperimentalWireGuard, while wgp.update() reuses the existing wgtun.
+            // Toggling ExperimentalWireGuard on without recreating leaves HandleLocal=true
+            // alongside Promiscuous=true, causing gVisor to drop all inbound packets on wgnic.
+            if (recreateActiveWgProxies) {
+                recreateActiveWgProxies()
+            }
         } catch (e: Exception) {
             Logger.e(LOG_TAG_VPN, "$TAG err set experimental settings: ${e.message}", e)
             logEvent(
@@ -4776,6 +4788,65 @@ class GoVpnAdapter : KoinComponent {
                 "Set experimental settings failed",
                 "Failed to set experimental settings to $value: ${e.message}"
             )
+        }
+    }
+
+    /**
+     * Removes and force-re-adds all active WireGuard proxies so firestack creates fresh
+     * gVisor stacks with updated immutable options (such as Stack.HandleLocal).
+     *
+     * Removes dependent (non-hop) configs before hops, then re-adds hops before dependents,
+     * preserving GlobalProxyHandler tracking by calling proxies.removeProxy() directly
+     * instead of removeWgProxy().
+     */
+    internal suspend fun recreateActiveWgProxies() {
+        if (!tunnel.isConnected) {
+            Logger.e(LOG_TAG_VPN, "$TAG no tunnel, skip recreate active wg proxies")
+            return
+        }
+        val wgConfigs: List<Config> = WireguardManager.getActiveConfigs()
+        if (wgConfigs.isEmpty()) {
+            Logger.i(LOG_TAG_VPN, "$TAG no active wg configs to recreate")
+            return
+        }
+        val proxies = getProxies()
+        if (proxies == null) {
+            Logger.w(LOG_TAG_VPN, "$TAG no proxies handle, skip recreate active wg proxies")
+            return
+        }
+
+        // Order hops consistently with setWireguardTunnelModeIfNeeded(): remove dependents
+        // (non-hop configs) before their underlying hops, then re-add hops before dependents.
+        val hops = WgHopManager.getAllHop()
+        val hopIds = hops.mapNotNull { it.removePrefix(ID_WG_BASE).toIntOrNull() }.toSet()
+        val hopConfigs = wgConfigs.filter { it.getId() in hopIds }
+        val nonHopConfigs = wgConfigs.filter { it.getId() !in hopIds }
+        val removeOrder = nonHopConfigs + hopConfigs
+        val addOrder = hopConfigs + nonHopConfigs
+
+        Logger.i(
+            LOG_TAG_VPN,
+            "$TAG recreating ${wgConfigs.size} active wg proxies (hops=${hopConfigs.size}, nonHops=${nonHopConfigs.size})"
+        )
+
+        // Do NOT call removeWgProxy() here: removeWgProxy() untracks the proxy from
+        // GlobalProxyHandler, which is only intended for explicit user disable/delete.
+        // Calling proxies.removeProxy() triggers BraveVPNService.onProxyRemoved(), which
+        // only refreshes overlay networks and removes the resolver without untracking.
+        removeOrder.forEach { cfg ->
+            val wgId = ID_WG_BASE + cfg.getId()
+            try {
+                proxies.removeProxy(wgId)
+                removeResolver(wgId)
+                Logger.i(LOG_TAG_VPN, "$TAG removed active wg proxy for recreation: $wgId")
+            } catch (e: Exception) {
+                Logger.w(LOG_TAG_VPN, "$TAG err removing wg proxy $wgId for recreation: ${e.message}")
+            }
+        }
+
+        addOrder.forEach { cfg ->
+            val wgId = ID_WG_BASE + cfg.getId()
+            addWgProxy(wgId, force = true)
         }
     }
 

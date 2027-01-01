@@ -32,6 +32,8 @@ import com.celzero.bravedns.service.ProxyManager
 import com.celzero.bravedns.service.RethinkBlocklistManager
 import com.celzero.bravedns.service.WireguardManager
 import com.celzero.bravedns.util.Constants
+import com.celzero.bravedns.wireguard.Config as WgConfig
+import com.celzero.bravedns.wireguard.WgHopManager
 import com.celzero.firestack.backend.Backend
 import com.celzero.firestack.backend.DNSResolver
 import com.celzero.firestack.backend.DNSTransport
@@ -44,7 +46,9 @@ import com.celzero.firestack.backend.RpnServer
 import com.celzero.firestack.backend.Server
 import com.celzero.firestack.backend.Services
 import com.celzero.firestack.intra.Bridge
+import com.celzero.firestack.intra.Intra
 import com.celzero.firestack.intra.Tunnel
+import com.celzero.firestack.settings.Settings
 import io.mockk.Runs
 import io.mockk.clearAllMocks
 import io.mockk.coEvery
@@ -53,8 +57,10 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.mockkStatic
 import io.mockk.spyk
 import io.mockk.unmockkAll
+import io.mockk.unmockkStatic
 import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +90,8 @@ import org.objenesis.ObjenesisStd
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -2166,6 +2174,15 @@ class GoVpnAdapterTest : KoinTest {
             val adapter = spyk(newAdapter(tunnel), recordPrivateCalls = true)
             val order = mutableListOf<String>()
 
+            coEvery { adapter.setExperimentalWireGuardSettings(any(), any()) } coAnswers {
+                order.add("expWg:${secondArg<Boolean>()}")
+            }
+            coEvery { adapter.setFloodWgMode() } coAnswers {
+                order.add("floodWg")
+            }
+            coEvery { adapter.enableWgSearchDomains() } coAnswers {
+                order.add("wgSearch")
+            }
             coEvery { adapter.setWireguardTunnelModeIfNeeded() } coAnswers {
                 order.add("wg")
             }
@@ -2185,17 +2202,262 @@ class GoVpnAdapterTest : KoinTest {
             coEvery { adapter.setDialStrategy(any(), any(), any(), any(), any()) } just Runs
             coEvery { adapter.setTransparency(any()) } just Runs
             coEvery { adapter.undelegatedDomains(any()) } just Runs
-            coEvery { adapter.setExperimentalWireGuardSettings(any()) } just Runs
             coEvery { adapter.setAutoDialsParallel(any()) } just Runs
             coEvery { adapter.setAutoMode() } just Runs
-            coEvery { adapter.setFloodWgMode() } just Runs
             coEvery { adapter.onLowMemory() } just Runs
-            coEvery { adapter.enableWgSearchDomains() } just Runs
             coEvery { adapter.getDnsStatus(any()) } returns 0
             coEvery { adapter.addMultipleDnsAsPlus(any()) } just Runs
 
             adapter.initResolverProxiesPcap(tunnelOptions(), cause = "startVpn", logSummary = false)
 
-            assertEquals(listOf("wg", "rdns", "transport", "customProxy"), order)
+            assertEquals(
+                listOf("expWg:false", "floodWg", "wgSearch", "wg", "rdns", "transport", "customProxy"),
+                order
+            )
         }
+
+    @Test
+    @Config(shadows = [GoVpnShadowIntraInit::class, GoVpnShadowSettingsInit::class])
+    fun `initResolverProxiesPcap applies wireguard global flags before wireguard tunnel mode without live recreation`() =
+        runTest {
+            mockkStatic(Intra::class, Settings::class)
+            mockkObject(WireguardManager, WgHopManager)
+            try {
+                val tunnel = mockk<Tunnel>(relaxed = true)
+                val proxies = mockk<Proxies>(relaxed = true)
+                val resolver = mockk<DNSResolver>(relaxed = true)
+                every { tunnel.isConnected } returns true
+                every { tunnel.proxies } returns proxies
+                every { tunnel.resolver } returns resolver
+                every { persistentState.nwEngExperimentalFeatures } returns true
+                every { persistentState.floodWireGuard } returns true
+                every { appConfig.isWireGuardEnabled() } returns true
+                every { appConfig.getPcapFilePath() } returns ""
+                every { appConfig.getDnsType() } returns AppConfig.DnsType.DOH
+                every { appConfig.isCustomSocks5Enabled() } returns false
+                every { appConfig.isCustomHttpProxyEnabled() } returns false
+                every { appConfig.isOrbotProxyEnabled() } returns false
+                every { WgHopManager.getAllHop() } returns emptyList()
+
+                val order = mutableListOf<String>()
+                every { Intra.experimentalWireGuard(any()) } answers {
+                    order.add("experimentalWg:${firstArg<Boolean>()}")
+                }
+                every { Intra.floodWireGuard(any()) } answers {
+                    order.add("floodWg:${firstArg<Boolean>()}")
+                }
+                every { Intra.wireGuardSearchDomains(any()) } answers {
+                    order.add("wgSearchDomains:${firstArg<Boolean>()}")
+                }
+                every { Intra.loopback(any()) } just Runs
+                every { Intra.lowMem(any()) } just Runs
+                every { Intra.transparency(any(), any()) } just Runs
+                every { Intra.undelegatedDomains(any()) } just Runs
+                every { Settings.setDialerOpts(any(), any(), any(), any(), any()) } returns false
+                every { Settings.setAutoMode(any()) } returns 0
+                every { Settings.setAutoDialsParallel(any()) } returns false
+                every { Settings.setPlusStrategy(any(), any()) } returns false
+                every { WireguardManager.getActiveConfigs() } answers {
+                    order.add("wgTunnelMode")
+                    emptyList()
+                }
+                every { proxies.removeProxy(any()) } answers {
+                    order.add("removeProxy:${firstArg<String>()}")
+                    true
+                }
+
+                val adapter = newAdapter(tunnel)
+                adapter.initResolverProxiesPcap(tunnelOptions(), cause = "init", logSummary = false)
+
+                assertEquals(
+                    listOf("experimentalWg:true", "floodWg:true", "wgSearchDomains:true", "wgTunnelMode"),
+                    order
+                )
+                verify(exactly = 0) { proxies.removeProxy(any()) }
+            } finally {
+                unmockkStatic(Intra::class, Settings::class)
+            }
+        }
+
+    @Test
+    @Config(shadows = [GoVpnShadowIntraInit::class])
+    fun `setExperimentalWireGuardSettings true removes non-hop before hop and re-adds hops first without untracking`() =
+        runTest {
+            mockkStatic(Intra::class)
+            mockkObject(WireguardManager, WgHopManager, GlobalProxyHandler)
+            try {
+                val tunnel = mockk<Tunnel>(relaxed = true)
+                val proxies = mockk<Proxies>(relaxed = true)
+                val resolver = mockk<DNSResolver>(relaxed = true)
+                every { tunnel.isConnected } returns true
+                every { tunnel.proxies } returns proxies
+                every { tunnel.resolver } returns resolver
+                every { Intra.experimentalWireGuard(any()) } just Runs
+                every { resolver.remove(any()) } returns true
+                every { GlobalProxyHandler.untrack(any()) } just Runs
+
+                val hopCfg = mockk<WgConfig>(relaxed = true) { every { getId() } returns 1 }
+                val nonHopCfg = mockk<WgConfig>(relaxed = true) { every { getId() } returns 2 }
+                val hopId = ProxyManager.ID_WG_BASE + "1"
+                val nonHopId = ProxyManager.ID_WG_BASE + "2"
+
+                every { WireguardManager.getActiveConfigs() } returns listOf(nonHopCfg, hopCfg)
+                every { WgHopManager.getAllHop() } returns listOf(hopId)
+
+                val adapter = spyk(newAdapter(tunnel), recordPrivateCalls = true)
+                val events = mutableListOf<String>()
+                every { Intra.experimentalWireGuard(true) } answers { events.add("flag:true") }
+                every { proxies.removeProxy(any()) } answers {
+                    events.add("removeProxy:${firstArg<String>()}")
+                    true
+                }
+                every { resolver.remove(any()) } answers {
+                    events.add("removeResolver:${firstArg<String>()}")
+                    true
+                }
+                coEvery { adapter.addWgProxy(any(), any()) } answers {
+                    events.add("add:${firstArg<String>()}:force=${secondArg<Boolean>()}")
+                }
+
+                adapter.setExperimentalWireGuardSettings(true, recreateActiveWgProxies = true)
+
+                assertEquals(
+                    listOf(
+                        "flag:true",
+                        "removeProxy:$nonHopId",
+                        "removeResolver:$nonHopId",
+                        "removeProxy:$hopId",
+                        "removeResolver:$hopId",
+                        "add:$hopId:force=true",
+                        "add:$nonHopId:force=true"
+                    ),
+                    events
+                )
+                verify(exactly = 0) { GlobalProxyHandler.untrack(any()) }
+                coVerify(exactly = 0) { adapter.removeWgProxy(any()) }
+            } finally {
+                unmockkStatic(Intra::class)
+            }
+        }
+
+    @Test
+    @Config(shadows = [GoVpnShadowIntraInit::class])
+    fun `setExperimentalWireGuardSettings false also recreates active wireguard proxies`() =
+        runTest {
+            mockkStatic(Intra::class)
+            mockkObject(WireguardManager, WgHopManager, GlobalProxyHandler)
+            try {
+                val tunnel = mockk<Tunnel>(relaxed = true)
+                val proxies = mockk<Proxies>(relaxed = true)
+                val resolver = mockk<DNSResolver>(relaxed = true)
+                every { tunnel.isConnected } returns true
+                every { tunnel.proxies } returns proxies
+                every { tunnel.resolver } returns resolver
+                every { resolver.remove(any()) } returns true
+                every { GlobalProxyHandler.untrack(any()) } just Runs
+
+                val hopCfg = mockk<WgConfig>(relaxed = true) { every { getId() } returns 1 }
+                val nonHopCfg = mockk<WgConfig>(relaxed = true) { every { getId() } returns 2 }
+                val hopId = ProxyManager.ID_WG_BASE + "1"
+                val nonHopId = ProxyManager.ID_WG_BASE + "2"
+
+                every { WireguardManager.getActiveConfigs() } returns listOf(hopCfg, nonHopCfg)
+                every { WgHopManager.getAllHop() } returns listOf(hopId)
+
+                val adapter = spyk(newAdapter(tunnel), recordPrivateCalls = true)
+                val events = mutableListOf<String>()
+                every { Intra.experimentalWireGuard(false) } answers { events.add("flag:false") }
+                every { proxies.removeProxy(any()) } answers {
+                    events.add("removeProxy:${firstArg<String>()}")
+                    true
+                }
+                every { resolver.remove(any()) } answers {
+                    events.add("removeResolver:${firstArg<String>()}")
+                    true
+                }
+                coEvery { adapter.addWgProxy(any(), any()) } answers {
+                    events.add("add:${firstArg<String>()}:force=${secondArg<Boolean>()}")
+                }
+
+                adapter.setExperimentalWireGuardSettings(false, recreateActiveWgProxies = true)
+
+                assertEquals(
+                    listOf(
+                        "flag:false",
+                        "removeProxy:$nonHopId",
+                        "removeResolver:$nonHopId",
+                        "removeProxy:$hopId",
+                        "removeResolver:$hopId",
+                        "add:$hopId:force=true",
+                        "add:$nonHopId:force=true"
+                    ),
+                    events
+                )
+                verify(exactly = 0) { GlobalProxyHandler.untrack(any()) }
+            } finally {
+                unmockkStatic(Intra::class)
+            }
+        }
+
+    @Test
+    @Config(shadows = [GoVpnShadowIntraInit::class])
+    fun `setExperimentalWireGuardSettings safely no-ops recreation when disconnected, proxies null, or no active configs`() =
+        runTest {
+            mockkStatic(Intra::class)
+            mockkObject(WireguardManager, WgHopManager)
+            try {
+                every { Intra.experimentalWireGuard(any()) } just Runs
+                every { WgHopManager.getAllHop() } returns emptyList()
+
+                // 1) Disconnected tunnel skips both Intra flag update and recreation.
+                val disconnectedTunnel = mockk<Tunnel>(relaxed = true)
+                every { disconnectedTunnel.isConnected } returns false
+                val disconnectedAdapter = spyk(newAdapter(disconnectedTunnel), recordPrivateCalls = true)
+                disconnectedAdapter.setExperimentalWireGuardSettings(true, recreateActiveWgProxies = true)
+                verify(exactly = 0) { Intra.experimentalWireGuard(any()) }
+                coVerify(exactly = 0) { disconnectedAdapter.recreateActiveWgProxies() }
+
+                // 2) Connected tunnel with no active WG configs updates Intra flag and skips remove/add.
+                val tunnel = mockk<Tunnel>(relaxed = true)
+                val proxies = mockk<Proxies>(relaxed = true)
+                every { tunnel.isConnected } returns true
+                every { tunnel.proxies } returns proxies
+                every { WireguardManager.getActiveConfigs() } returns emptyList()
+                val adapter = spyk(newAdapter(tunnel), recordPrivateCalls = true)
+                adapter.setExperimentalWireGuardSettings(true, recreateActiveWgProxies = true)
+                verify(exactly = 1) { Intra.experimentalWireGuard(true) }
+                verify(exactly = 0) { proxies.removeProxy(any()) }
+                coVerify(exactly = 0) { adapter.addWgProxy(any(), any()) }
+
+                // 3) Connected tunnel with null proxies handle updates Intra flag and safely returns.
+                val wgCfg = mockk<WgConfig>(relaxed = true) { every { getId() } returns 1 }
+                every { WireguardManager.getActiveConfigs() } returns listOf(wgCfg)
+                every { tunnel.proxies } returns null
+                adapter.setExperimentalWireGuardSettings(false, recreateActiveWgProxies = true)
+                verify(exactly = 1) { Intra.experimentalWireGuard(false) }
+                coVerify(exactly = 0) { adapter.addWgProxy(any(), any()) }
+            } finally {
+                unmockkStatic(Intra::class)
+            }
+        }
+}
+
+@Implements(Intra::class)
+class GoVpnShadowIntraInit {
+    companion object {
+        @Implementation
+        @JvmStatic
+        fun `__staticInitializer__`() {
+        }
+    }
+}
+
+@Implements(Settings::class)
+class GoVpnShadowSettingsInit {
+    companion object {
+        @Implementation
+        @JvmStatic
+        fun `__staticInitializer__`() {
+        }
+    }
 }
