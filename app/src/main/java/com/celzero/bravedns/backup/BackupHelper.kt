@@ -57,7 +57,8 @@ enum class WgRestorePolicy {
 data class BackupArchiveInspection(
     val wgExcluded: Boolean,
     val hasWgConfEntries: Boolean,
-    val metadataFound: Boolean
+    val metadataFound: Boolean,
+    val isEncrypted: Boolean = false
 )
 
 data class PreservedWgConfig(
@@ -146,6 +147,12 @@ class BackupHelper {
         // temp zip  file name
         const val TEMP_ZIP_FILE_NAME = "temp.rbk"
 
+        // temp decrypted staging zip file name (deleted immediately after unzip / on failure)
+        const val TEMP_DECRYPTED_FILE_NAME = "temp_decrypted.rbk"
+
+        // opaque in-memory token referencing a password stored in BackupCrypto (never raw password in WorkManager DB)
+        const val DATA_BUILDER_PASSWORD_TOKEN = "backupPasswordToken"
+
         // intent scheme
         const val INTENT_SCHEME = "content"
 
@@ -179,6 +186,10 @@ class BackupHelper {
         const val ERR_BACKUP_DB_FAILED = "backup_db_failed"
         const val ERR_BACKUP_ZIP_FAILED = "backup_zip_failed"
         const val ERR_BACKUP_WRITE_FAILED = "backup_write_failed"
+        const val ERR_BACKUP_ENCRYPT_FAILED = "backup_encrypt_failed"
+        const val ERR_PASSWORD_REQUIRED = "password_required"
+        const val ERR_DECRYPT_FAILED = "decrypt_failed"
+        const val ERR_UNSUPPORTED_ENCRYPTION = "unsupported_encryption"
         const val ERR_STORAGE_FULL = "storage_full"
         const val ERR_UNKNOWN = "unknown"
 
@@ -448,6 +459,8 @@ class BackupHelper {
                 ERR_BACKUP_DB_FAILED -> R.string.brbs_err_backup_db_failed
                 ERR_BACKUP_ZIP_FAILED -> R.string.brbs_err_backup_zip_failed
                 ERR_BACKUP_WRITE_FAILED -> R.string.brbs_err_backup_write_failed
+                ERR_BACKUP_ENCRYPT_FAILED -> R.string.brbs_err_backup_encrypt_failed
+                ERR_PASSWORD_REQUIRED -> R.string.brbs_err_password_required
                 ERR_STORAGE_FULL -> R.string.brbs_err_storage_full
                 else -> R.string.brbs_backup_dialog_failure_message
             }
@@ -464,6 +477,9 @@ class BackupHelper {
                 ERR_APP_DB_MIGRATION_FAILED -> R.string.brbs_err_app_db_migration_failed
                 ERR_PREFS_FAILED -> R.string.brbs_err_prefs_failed
                 ERR_DB_SWAP_FAILED -> R.string.brbs_err_db_swap_failed
+                ERR_PASSWORD_REQUIRED -> R.string.brbs_err_password_required
+                ERR_DECRYPT_FAILED -> R.string.brbs_err_decrypt_failed
+                ERR_UNSUPPORTED_ENCRYPTION -> R.string.brbs_err_unsupported_encryption
                 ERR_STORAGE_FULL -> R.string.brbs_err_storage_full
                 else -> R.string.brbs_restore_dialog_failure_message
             }
@@ -542,7 +558,20 @@ class BackupHelper {
             var totalInflatedBytes = 0L
             var limitExceeded = false
             try {
-                ZipInputStream(BufferedInputStream(inputStream)).use { zis ->
+                BufferedInputStream(inputStream).use { buffered ->
+                    buffered.mark(BackupCrypto.MAGIC.size)
+                    val magicBuf = ByteArray(BackupCrypto.MAGIC.size)
+                    val magicRead = BackupCrypto.readUpTo(buffered, magicBuf)
+                    buffered.reset()
+                    if (magicRead == BackupCrypto.MAGIC.size && BackupCrypto.isEncryptedBackup(magicBuf)) {
+                        return BackupArchiveInspection(
+                            wgExcluded = false,
+                            hasWgConfEntries = false,
+                            metadataFound = false,
+                            isEncrypted = true
+                        )
+                    }
+                    ZipInputStream(buffered).use { zis ->
                     var entry: ZipEntry? = zis.nextEntry
                     while (entry != null) {
                         entryCount++
@@ -606,6 +635,7 @@ class BackupHelper {
                         }
                         zis.closeEntry()
                         entry = zis.nextEntry
+                    }
                     }
                 }
             } catch (e: Exception) {
