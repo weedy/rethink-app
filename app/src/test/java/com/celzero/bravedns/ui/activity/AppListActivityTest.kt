@@ -8,12 +8,14 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
 import androidx.paging.PagingData
 import com.celzero.bravedns.database.AppInfo
+import com.celzero.bravedns.database.ProxyAppMappingRepository
 import com.celzero.bravedns.service.EventLogger
 import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.database.RefreshDatabase
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.viewmodel.AppInfoViewModel
 import io.mockk.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -46,17 +48,24 @@ class AppListActivityTest {
         // Only framework cleanup is a no-op: this strict, constructor-free VM has no resources.
         every { ViewModel::class.java.getDeclaredMethod("clear\$lifecycle_viewmodel").invoke(vm) } returns null
         refresh = mockk(); events = mockk()
+        val proxyDb = mockk<ProxyAppMappingRepository>(relaxed = true)
+        coEvery { proxyDb.getApps() } returns emptyList()
+        every { refresh.isPackageQueryRestricted } returns MutableStateFlow(false)
         every { prefs.theme } returns Themes.LIGHT.id
         every { vm.appInfo } returns data
         every { vm.setFilter(any()) } answers { queries += firstArg<AppListActivity.Filters>().searchString }
-        startKoin { modules(module { single { prefs }; single { vm }; single { refresh }; single { events } }) }
+        startKoin { modules(module { single { prefs }; single { vm }; single { refresh }; single { events }; single { proxyDb } }) }
         host = Robolectric.buildActivity(AppListActivity::class.java).setup().visible()
         compose.waitForIdle()
     }
     @After fun tearDown() {
         try {
             if (::host.isInitialized && !host.get().isDestroyed) host.pause().stop().destroy()
-            verify { listOf(refresh, events) wasNot Called }
+            verify { events wasNot Called }
+            // AppListActivity reads refresh.isPackageQueryRestricted during onResume()/initObserver();
+            // confirm no other (mutating/refresh) calls were made on refresh.
+            verify(atLeast = 1) { refresh.isPackageQueryRestricted }
+            confirmVerified(refresh)
         } finally {
             stopKoin()
         }
