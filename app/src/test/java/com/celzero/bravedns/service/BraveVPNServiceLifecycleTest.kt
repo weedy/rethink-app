@@ -49,6 +49,7 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.mockkStatic
+import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
@@ -2248,9 +2249,19 @@ class BraveVPNServiceLifecycleTest : KoinTest {
 
         mockkStatic(Intra::class, Settings::class)
         try {
+            val protosSlot = slot<Long>()
             every { Intra.logLevel(any(), any(), any()) } just Runs
             every {
-                Intra.connect(any(), any(), any(), any(), any(), any(), any())
+                Intra.connectWithProto(
+                    any(),
+                    any(),
+                    any(),
+                    capture(protosSlot),
+                    any(),
+                    any(),
+                    any(),
+                    any()
+                )
             } returns mockTunnel
             every { Intra.loopback(any()) } just Runs
             every { Intra.lowMem(any()) } just Runs
@@ -2286,6 +2297,10 @@ class BraveVPNServiceLifecycleTest : KoinTest {
                     "hasTunnel=${service.hasTunnel()})",
                 observersRegistered.get()
             )
+            verify(exactly = 1) {
+                Intra.connectWithProto(any(), any(), any(), any(), any(), any(), any(), any())
+            }
+            assertEquals(InternetProtocol.IPv4.value(), protosSlot.captured)
             // Give the microsecond between compareAndSet(false, true) and drainPendingRestartRequests return.
             Thread.sleep(20)
 
