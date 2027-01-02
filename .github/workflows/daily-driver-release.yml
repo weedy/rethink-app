@@ -1,0 +1,314 @@
+name: Daily Driver Release
+
+on:
+  push:
+    branches:
+      - daily-driver
+  workflow_dispatch:
+    inputs:
+      firestack_ref:
+        description: "weedy/firestack git ref to build"
+        required: false
+        type: string
+        default: "daily-driver"
+      prerelease:
+        description: "Publish GitHub Release as pre-release"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-driver-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Build and publish daily-driver APKs
+    runs-on: ubuntu-latest
+    # Fork-only safety guard: never run release jobs if accidentally triggered upstream.
+    if: github.repository == 'weedy/rethink-app'
+    steps:
+      - name: Checkout rethink-app
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          path: rethink-app
+
+      - name: Checkout weedy/firestack
+        uses: actions/checkout@v6
+        with:
+          repository: weedy/firestack
+          ref: ${{ inputs.firestack_ref || 'daily-driver' }}
+          fetch-depth: 0
+          path: firestack
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: firestack/go.mod
+          cache: true
+          cache-dependency-path: firestack/go.sum
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            rethink-app/gradle/lib.toml
+            rethink-app/**/*.gradle*
+
+      - name: Verify and export Android SDK and NDK paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "::error::ANDROID_HOME is not set on this runner."
+            exit 1
+          fi
+          echo "ANDROID_HOME=${ANDROID_HOME}" >> "${GITHUB_ENV}"
+
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}" ]; then
+            NDK_DIR=$(find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}" ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "${SDKMANAGER}" ]; then
+              SDKMANAGER=$(command -v sdkmanager || true)
+            fi
+            if [ -z "${SDKMANAGER}" ]; then
+              echo "::error::Android NDK not found and sdkmanager is unavailable."
+              exit 1
+            fi
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            NDK_PKG=$("${SDKMANAGER}" --list 2>/dev/null | awk '/ndk;/{print $1}' | sort -V | tail -n 1)
+            if [ -z "${NDK_PKG}" ]; then
+              echo "::error::Could not determine an available Android NDK package via sdkmanager."
+              exit 1
+            fi
+            "${SDKMANAGER}" --install "${NDK_PKG}"
+            NDK_DIR="${ANDROID_HOME}/ndk/${NDK_PKG#ndk;}"
+          fi
+          if [ ! -d "${NDK_DIR}" ]; then
+            echo "::error::Resolved ANDROID_NDK_HOME directory does not exist: ${NDK_DIR}"
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "Using ANDROID_HOME=${ANDROID_HOME}"
+          echo "Using ANDROID_NDK_HOME=${NDK_DIR}"
+
+      - name: Install gomobile and gobind pinned to firestack/go.mod
+        shell: bash
+        run: |
+          set -euo pipefail
+          MOBILE_VER=$(go -C firestack list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' golang.org/x/mobile)
+          if [ -z "${MOBILE_VER}" ]; then
+            echo "::error::Failed to resolve golang.org/x/mobile version from firestack/go.mod"
+            exit 1
+          fi
+          echo "Installing gomobile/gobind at golang.org/x/mobile@${MOBILE_VER}"
+          go install "golang.org/x/mobile/cmd/gomobile@${MOBILE_VER}"
+          go install "golang.org/x/mobile/cmd/gobind@${MOBILE_VER}"
+          GO_BIN="$(go env GOPATH)/bin"
+          echo "${GO_BIN}" >> "${GITHUB_PATH}"
+          "${GO_BIN}/gomobile" init
+
+      - name: Build firestack AAR (all ABIs, release flags)
+        shell: bash
+        working-directory: firestack
+        env:
+          GODEBUG: cgocheck=0
+          # Matches scripts/rdns_tools/build_firestack.py default (debug_log=False)
+          CGO_LDFLAGS: "-s -w -Wl,-z,max-page-size=16384"
+        run: |
+          set -euo pipefail
+          OUT_AAR="${GITHUB_WORKSPACE}/firestack/build/intra/tun2socks-debug.aar"
+          mkdir -p "$(dirname "${OUT_AAR}")"
+          COMMIT=$(git rev-parse --short HEAD)
+          DATE_UTC=$(date -u +%Y%m%d%H%M%S)
+          LDFLAGS="-w -s -buildid= -checklinkname=0 -X github.com/celzero/firestack/intra/core.Date=${DATE_UTC} -X github.com/celzero/firestack/intra/core.Commit=${COMMIT}"
+
+          # Build -target=android (all ABIs) so multi-ABI splits and universal APK all contain libgojni.so.
+          gomobile bind \
+            -trimpath \
+            -v \
+            -x \
+            -javapkg com.celzero.firestack \
+            -androidapi 23 \
+            -target=android \
+            -tags=android \
+            -ldflags "${LDFLAGS}" \
+            -o "${OUT_AAR}" \
+            github.com/celzero/firestack/intra \
+            github.com/celzero/firestack/intra/backend \
+            github.com/celzero/firestack/intra/settings
+
+          if [ ! -s "${OUT_AAR}" ]; then
+            echo "::error::Expected firestack AAR was not produced or is empty: ${OUT_AAR}"
+            exit 1
+          fi
+          ls -lh "${OUT_AAR}"
+
+      - name: Restore debug keystore
+        shell: bash
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [ -z "${DEBUG_KEYSTORE_B64}" ]; then
+            echo "::error::Missing secret DEBUG_KEYSTORE_B64. Base64-encode your local debug keystore and add it to Settings -> Secrets and variables -> Actions -> DEBUG_KEYSTORE_B64 so CI APKs remain upgrade-compatible with local installs."
+            exit 1
+          fi
+          mkdir -p "${HOME}/.android"
+          printf '%s' "${DEBUG_KEYSTORE_B64}" | tr -d '[:space:]' | base64 -d > "${HOME}/.android/debug.keystore"
+          chmod 600 "${HOME}/.android/debug.keystore"
+          if [ ! -s "${HOME}/.android/debug.keystore" ]; then
+            echo "::error::Decoded ${HOME}/.android/debug.keystore is empty. Verify DEBUG_KEYSTORE_B64 is valid base64."
+            exit 1
+          fi
+
+      - name: Compute version metadata
+        id: meta
+        shell: bash
+        env:
+          FIRESTACK_REF: ${{ inputs.firestack_ref || 'daily-driver' }}
+        run: |
+          set -euo pipefail
+          RETHINK_DESC=$(git -C rethink-app describe --tags --always)
+          RETHINK_SHA=$(git -C rethink-app rev-parse --short HEAD)
+          FIRESTACK_SHA=$(git -C firestack rev-parse --short HEAD)
+
+          if [[ "${RETHINK_DESC}" != v* ]]; then
+            echo "::warning::rethink-app git describe '${RETHINK_DESC}' does not start with 'v'. Push the latest version tag (e.g. v0.5.9) to weedy/rethink-app so versionName matches local builds."
+          fi
+
+          SAFE_DESC=$(printf '%s' "${RETHINK_DESC}" | tr -c 'A-Za-z0-9._+-' '-')
+          SAFE_DESC="${SAFE_DESC%-}"
+          RELEASE_TAG="daily-driver-${SAFE_DESC}-fs-${FIRESTACK_SHA}"
+          RELEASE_TITLE="Daily Driver ${RETHINK_DESC} (firestack ${FIRESTACK_SHA})"
+
+          {
+            echo "rethink_desc=${RETHINK_DESC}"
+            echo "rethink_sha=${RETHINK_SHA}"
+            echo "firestack_sha=${FIRESTACK_SHA}"
+            echo "firestack_ref=${FIRESTACK_REF}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "release_title=${RELEASE_TITLE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build R8 side-by-side APKs
+        shell: bash
+        working-directory: rethink-app
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          # Do not override VERSION_CODE; inherit from gradle.properties so upgrades match local builds.
+          ./gradlew assembleFdroidFullReleaseDebug \
+            -PsideBySideDebug=true \
+            -PfirestackRepo=local \
+            -PfirestackLocalAar="${GITHUB_WORKSPACE}/firestack/build/intra/tun2socks-debug.aar" \
+            --no-daemon \
+            --stacktrace
+
+      - name: Verify package ID and collect release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          AAPT2=$(find "${ANDROID_HOME}/build-tools" -type f -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "${AAPT2}" ] || [ ! -x "${AAPT2}" ]; then
+            echo "::error::aapt2 not found under ${ANDROID_HOME}/build-tools"
+            exit 1
+          fi
+          echo "Using aapt2: ${AAPT2}"
+
+          APK_DIR="rethink-app/app/build/outputs/apk/fdroidFull/releaseDebug"
+          shopt -s nullglob
+          APKS=("${APK_DIR}"/*.apk)
+          shopt -u nullglob
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::No APKs found in ${APK_DIR}"
+            exit 1
+          fi
+
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          for apk in "${APKS[@]}"; do
+            PKG_LINE=$("${AAPT2}" dump badging "${apk}" | grep -m1 '^package:' || true)
+            echo "$(basename "${apk}"): ${PKG_LINE}"
+            if ! printf '%s\n' "${PKG_LINE}" | grep -q "name='com.celzero.bravedns.debug'"; then
+              echo "::error::Refusing to publish $(basename "${apk}"): expected package name='com.celzero.bravedns.debug', got: ${PKG_LINE}"
+              exit 1
+            fi
+            cp -f "${apk}" release-assets/
+          done
+
+          (cd release-assets && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: daily-driver-${{ steps.meta.outputs.rethink_sha }}-fs-${{ steps.meta.outputs.firestack_sha }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE_INPUT: ${{ inputs.prerelease }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.meta.outputs.release_title }}
+          RETHINK_DESC: ${{ steps.meta.outputs.rethink_desc }}
+          RETHINK_SHA: ${{ steps.meta.outputs.rethink_sha }}
+          FIRESTACK_SHA: ${{ steps.meta.outputs.firestack_sha }}
+          FIRESTACK_REF: ${{ steps.meta.outputs.firestack_ref }}
+        run: |
+          set -euo pipefail
+          IS_PRERELEASE="true"
+          if [ "${PRERELEASE_INPUT}" = "false" ]; then
+            IS_PRERELEASE="false"
+          fi
+
+          cat > release-notes.md <<EOF
+          Automated fork build of \`weedy/rethink-app\` (\`daily-driver\`) with local \`weedy/firestack\`.
+
+          - **Package ID:** \`com.celzero.bravedns.debug\` (side-by-side install; does not overwrite prod \`com.celzero.bravedns\`)
+          - **rethink-app:** \`${RETHINK_DESC}\` (\`${RETHINK_SHA}\`)
+          - **firestack:** \`${FIRESTACK_REF}\` (\`${FIRESTACK_SHA}\`)
+          - **Build config:** \`fdroidFullReleaseDebug\`, R8 enabled, FlightRecorder enabled, \`VERSION_CODE\` inherited from \`gradle.properties\`
+
+          ### Which APK to install
+          - **Modern phones (e.g. Pixel):** grab the \`arm64-v8a\` APK
+          - **Fallback / unsure:** grab the \`universal\` APK
+          - Checksums are included in \`SHA256SUMS.txt\`.
+          EOF
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${RELEASE_TAG}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release-notes.md \
+              --prerelease="${IS_PRERELEASE}" \
+              --repo "${GITHUB_REPOSITORY}"
+          else
+            CREATE_ARGS=(
+              release create "${RELEASE_TAG}" release-assets/*
+              --title "${RELEASE_TITLE}"
+              --notes-file release-notes.md
+              --target "${GITHUB_SHA}"
+              --repo "${GITHUB_REPOSITORY}"
+            )
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh "${CREATE_ARGS[@]}"
+          fi
