@@ -36,13 +36,16 @@ import com.celzero.bravedns.backup.BackupHelper.Companion.CREATED_TIME
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_BACKUP_PATH
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_BACKUP_URI
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_INCLUDE_WG
+import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_BUILDER_PASSWORD_TOKEN
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_ERROR_REASON
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_INCLUDE_LOGS
 import com.celzero.bravedns.backup.BackupHelper.Companion.DATA_LOGS_SKIPPED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_BACKUP_DB_FAILED
+import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_BACKUP_ENCRYPT_FAILED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_BACKUP_WRITE_FAILED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_BACKUP_ZIP_FAILED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_INVALID_INPUT
+import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_PASSWORD_REQUIRED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_PREFS_FAILED
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_STORAGE_FULL
 import com.celzero.bravedns.backup.BackupHelper.Companion.ERR_UNKNOWN
@@ -107,16 +110,36 @@ class BackupAgent(val context: Context, workerParams: WorkerParameters) :
         val backupFilePath = inputData.getString(DATA_BUILDER_BACKUP_PATH)
         val includeLogs = inputData.getBoolean(DATA_INCLUDE_LOGS, false)
         val includeWireGuard = inputData.getBoolean(DATA_BUILDER_INCLUDE_WG, true)
+        val passwordToken = inputData.getString(DATA_BUILDER_PASSWORD_TOKEN)
         if (backupFileUri == null && backupFilePath == null) {
+            BackupCrypto.clearPendingPassword(passwordToken)
             Logger.w(LOG_TAG_BACKUP_RESTORE, "backup file uri and path are null, return failure")
             return@withContext Result.failure(workDataOf(DATA_ERROR_REASON to ERR_INVALID_INPUT))
         }
 
+        // Consume optional password from in-memory registry; never downgrade to plaintext if a
+        // token was provided but lost (e.g. process death between enqueue and worker start).
+        val password: CharArray? = if (!passwordToken.isNullOrEmpty()) {
+            BackupCrypto.consumePendingPassword(passwordToken, BackupCrypto.PasswordPurpose.BACKUP)
+                ?: run {
+                    Logger.w(LOG_TAG_BACKUP_RESTORE, "backup password token missing or expired")
+                    return@withContext Result.failure(
+                        workDataOf(DATA_ERROR_REASON to ERR_PASSWORD_REQUIRED)
+                    )
+                }
+        } else {
+            null
+        }
+
         Logger.d(
             LOG_TAG_BACKUP_RESTORE,
-            "begin backup process with file uri: $backupFileUri, path: $backupFilePath, includeLogs: $includeLogs, includeWireGuard: $includeWireGuard"
+            "begin backup process with file uri: $backupFileUri, path: $backupFilePath, includeLogs: $includeLogs, includeWireGuard: $includeWireGuard, encrypted: ${password != null}"
         )
-        val isBackupSucceed = startBackupProcess(backupFileUri, backupFilePath, includeLogs, includeWireGuard)
+        val isBackupSucceed = try {
+            startBackupProcess(backupFileUri, backupFilePath, includeLogs, includeWireGuard, password)
+        } finally {
+            password?.fill('\u0000')
+        }
 
         Logger.i(
             LOG_TAG_BACKUP_RESTORE,
@@ -135,7 +158,8 @@ class BackupAgent(val context: Context, workerParams: WorkerParameters) :
         backupFileUri: Uri?,
         backupFilePath: String? = null,
         includeLogs: Boolean = false,
-        includeWireGuard: Boolean = true
+        includeWireGuard: Boolean = true,
+        password: CharArray? = null
     ): Boolean {
         var processCompleted: Boolean
         val tempDir = getTempDir(context)
@@ -213,7 +237,7 @@ class BackupAgent(val context: Context, workerParams: WorkerParameters) :
                 return false
             }
 
-            return zipAndCopyToDestination(tempDir, backupFileUri, backupFilePath)
+            return zipAndCopyToDestination(tempDir, backupFileUri, backupFilePath, password)
         } catch (e: Exception) {
             if (isStorageFullError(e)) {
                 errorReason = ERR_STORAGE_FULL
@@ -346,12 +370,17 @@ class BackupAgent(val context: Context, workerParams: WorkerParameters) :
         return "$VERSION:$version|$PACKAGE_NAME:${context.packageName}|$CREATED_TIME:${SystemClock.elapsedRealtime()}|$WG_EXCLUDED:${!includeWireGuard}"
     }
 
-    private fun zipAndCopyToDestination(tempDir: File, destUri: Uri?, destPath: String?): Boolean {
+    private fun zipAndCopyToDestination(
+        tempDir: File,
+        destUri: Uri?,
+        destPath: String?,
+        password: CharArray? = null
+    ): Boolean {
         val bZipSucceeded: Boolean = zip(filesPathToZip, tempDir.path)
 
         Logger.i(
             LOG_TAG_BACKUP_RESTORE,
-            "backup zip completed, is success? $bZipSucceeded, proceed to copy to $destUri / $destPath"
+            "backup zip completed, is success? $bZipSucceeded, proceed to copy to $destUri / $destPath (encrypted=${password != null})"
         )
 
         if (!bZipSucceeded) {
@@ -361,14 +390,23 @@ class BackupAgent(val context: Context, workerParams: WorkerParameters) :
         }
 
         val tempZipFile = File(tempDir, TEMP_ZIP_FILE_NAME)
+        var destFileForCleanup: File? = null
+        var copyCompleted = false
         try {
             // file-path fallback: destination is an app-accessible plain file, no SAF
             if (destPath != null) {
-                FileInputStream(tempZipFile).use { input ->
-                    FileOutputStream(File(destPath)).use { output ->
-                        input.copyTo(output, BUFFER_SIZE)
+                val destFile = File(destPath)
+                destFileForCleanup = destFile
+                FileOutputStream(destFile).use { output ->
+                    if (password != null) {
+                        BackupCrypto.encryptFile(tempZipFile, output, password)
+                    } else {
+                        FileInputStream(tempZipFile).use { input ->
+                            input.copyTo(output, BUFFER_SIZE)
+                        }
                     }
                 }
+                copyCompleted = true
                 Logger.i(
                     LOG_TAG_BACKUP_RESTORE,
                     "Copy completed, delete the temp dir ${tempZipFile.path}"
@@ -389,16 +427,29 @@ class BackupAgent(val context: Context, workerParams: WorkerParameters) :
                 errorReason = ERR_BACKUP_WRITE_FAILED
                 return false
             }
-            FileInputStream(tempZipFile).use { input ->
-                outputStream.use { output ->
-                    input.copyTo(output, BUFFER_SIZE)
+            outputStream.use { output ->
+                if (password != null) {
+                    BackupCrypto.encryptFile(tempZipFile, output, password)
+                } else {
+                    FileInputStream(tempZipFile).use { input ->
+                        input.copyTo(output, BUFFER_SIZE)
+                    }
                 }
             }
+            copyCompleted = true
             Logger.i(
                 LOG_TAG_BACKUP_RESTORE,
                 "Copy completed, delete the temp dir ${tempZipFile.path}"
             )
             return true
+        } catch (e: BackupCryptoException) {
+            errorReason = ERR_BACKUP_ENCRYPT_FAILED
+            Logger.w(
+                LOG_TAG_BACKUP_RESTORE,
+                "encryption failed for destination ($destUri / $destPath): ${e.message}",
+                e
+            )
+            return false
         } catch (e: Exception) {
             errorReason = if (isStorageFullError(e)) ERR_STORAGE_FULL else ERR_BACKUP_WRITE_FAILED
             Logger.w(
@@ -408,6 +459,9 @@ class BackupAgent(val context: Context, workerParams: WorkerParameters) :
             )
             return false
         } finally {
+            if (!copyCompleted) {
+                destFileForCleanup?.let { deleteResidue(it) }
+            }
             deleteResidue(tempZipFile)
         }
     }
