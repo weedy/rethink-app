@@ -102,6 +102,7 @@ class LocalBlocklistStasisTest {
     fun setUp() {
         BackupHelper.isRestoreDbSwapInProgress = false
         BackupHelper.isRestoreRestartPending = false
+        BackupHelper.isRestoreRestartScheduled = false
         Dispatchers.setMain(mainDispatcher)
         context = RuntimeEnvironment.getApplication()
         WorkManagerTestInitHelper.initializeTestWorkManager(context)
@@ -116,6 +117,7 @@ class LocalBlocklistStasisTest {
         clearAllMocks()
         BackupHelper.isRestoreDbSwapInProgress = false
         BackupHelper.isRestoreRestartPending = false
+        BackupHelper.isRestoreRestartScheduled = false
         HomeScreenActivity.stasisAutoDownloadState.set(HomeScreenActivity.Companion.StasisAutoDownloadState.IDLE)
     }
 
