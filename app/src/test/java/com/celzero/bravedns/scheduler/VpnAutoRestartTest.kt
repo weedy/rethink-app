@@ -15,19 +15,37 @@
  */
 package com.celzero.bravedns.scheduler
 
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.Service
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Resources
+import android.net.VpnService
 import android.os.Looper
 import androidx.lifecycle.Observer
 import com.celzero.bravedns.backup.RestoreAgent
+import com.celzero.bravedns.net.go.GoVpnAdapter
+import com.celzero.bravedns.receiver.NotificationActionReceiver
 import com.celzero.bravedns.scheduler.VpnAutoRestartManager.RestartOutcome
+import com.celzero.bravedns.service.BraveVPNService
+import com.celzero.bravedns.service.EventLogger
 import com.celzero.bravedns.service.PersistentState
+import com.celzero.bravedns.service.VpnController
+import com.celzero.bravedns.service.VpnState
+import com.celzero.bravedns.ui.HomeScreenActivity
+import com.celzero.bravedns.ui.activity.AppLockActivity
+import com.celzero.bravedns.ui.fragment.HomeScreenFragment
+import com.celzero.bravedns.util.Constants
 import io.mockk.clearAllMocks
 import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.spyk
 import io.mockk.unmockkAll
+import io.mockk.verify
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -36,9 +54,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.koin.core.context.loadKoinModules
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
+import org.koin.core.context.unloadKoinModules
 import org.koin.dsl.module
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -48,6 +69,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -104,7 +127,7 @@ class VpnAutoRestartTest {
         VpnAutoRestartManager.clockMs = { nowMs }
         VpnAutoRestartManager.monotonicClockMs = { monoNowMs }
         VpnAutoRestartManager.hasTunnel = { false }
-        VpnAutoRestartManager.isActivationRequested = { false }
+        VpnAutoRestartManager.isStartInProgress = { false }
         VpnAutoRestartManager.prepareVpn = { null }
         VpnAutoRestartManager.hasLocalNetworkPermission = { localNetworkPermissionGranted }
         VpnAutoRestartManager.startVpn = {
@@ -133,6 +156,9 @@ class VpnAutoRestartTest {
                 }
             )
         }
+        // VpnController is a singleton whose Koin inject() delegate caches the first
+        // PersistentState seen in the JVM; bind each test's fresh instance explicitly.
+        VpnController.setPersistentStateForTest(persistentState)
     }
 
     @After
@@ -144,6 +170,7 @@ class VpnAutoRestartTest {
         }
         unmockkAll()
         clearAllMocks()
+        VpnController.setPersistentStateForTest(null)
     }
 
     @Test
@@ -228,10 +255,10 @@ class VpnAutoRestartTest {
     }
 
     @Test
-    fun `5 - excluded reasons do not schedule and revoked or local-network-denied cancel existing schedule`() {
+    fun `5 - excluded reasons do not schedule and bkup, revoked, or local-network-denied cancel existing schedule`() {
         persistentState.vpnAutoRestartMinutes = 30
 
-        val nonCancellingExcluded = listOf("bkup", "auto-start-permission-missing")
+        val nonCancellingExcluded = listOf("auto-start-permission-missing")
         for (reason in nonCancellingExcluded) {
             enqueueCalls.clear()
             val result =
@@ -245,6 +272,32 @@ class VpnAutoRestartTest {
             assertTrue("Expected no work enqueued for reason=$reason", enqueueCalls.isEmpty())
             assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
         }
+
+        // Arm a schedule first, then trigger "bkup"
+        val armedForBkup =
+            VpnAutoRestartManager.scheduleOnUserStop(
+                context,
+                persistentState,
+                reason = "home",
+                userInitiated = true
+            )
+        assertTrue(armedForBkup > 0L)
+        enqueueCalls.clear()
+        cancelWorkCalls = 0
+        cancelNotifCalls = 0
+
+        val bkupResult =
+            VpnAutoRestartManager.scheduleOnUserStop(
+                context,
+                persistentState,
+                reason = "bkup",
+                userInitiated = true
+            )
+        assertEquals(0L, bkupResult)
+        assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertTrue(enqueueCalls.isEmpty())
+        assertEquals(1, cancelWorkCalls)
+        assertEquals(1, cancelNotifCalls)
 
         // Arm a schedule first, then trigger "revoked"
         val armedAt =
@@ -433,11 +486,11 @@ class VpnAutoRestartTest {
     }
 
     @Test
-    fun `11 - executeAutoRestart skips when hasTunnel or isActivationRequested is true`() {
+    fun `11 - executeAutoRestart skips when hasTunnel or isStartInProgress is true`() {
         persistentState.vpnAutoRestartMinutes = 60
 
         VpnAutoRestartManager.hasTunnel = { true }
-        VpnAutoRestartManager.isActivationRequested = { false }
+        VpnAutoRestartManager.isStartInProgress = { false }
         VpnAutoRestartManager.schedule(context, persistentState, 60)
         val gen1 = VpnAutoRestartManager.currentGeneration(persistentState)
         assertEquals(
@@ -447,7 +500,7 @@ class VpnAutoRestartTest {
         assertEquals(0, startVpnCalls)
 
         VpnAutoRestartManager.hasTunnel = { false }
-        VpnAutoRestartManager.isActivationRequested = { true }
+        VpnAutoRestartManager.isStartInProgress = { true }
         VpnAutoRestartManager.schedule(context, persistentState, 60)
         val gen2 = VpnAutoRestartManager.currentGeneration(persistentState)
         assertEquals(
@@ -549,6 +602,67 @@ class VpnAutoRestartTest {
         assertEquals("1h 30m", VpnAutoRestartManager.formatRemainingShort(90 * 60_000L))
         assertEquals("45m", VpnAutoRestartManager.formatRemainingShort(45 * 60_000L))
         assertEquals("< 1m", VpnAutoRestartManager.formatRemainingShort(30_000L))
+    }
+
+    @Test
+    fun `15 - NotificationActionReceiver validates cancel generation and ignores restart-now broadcast`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val gen1 = VpnAutoRestartManager.currentGeneration(persistentState)
+        val sched2 = VpnAutoRestartManager.schedule(context, persistentState, 120)
+        val gen2 = VpnAutoRestartManager.currentGeneration(persistentState)
+        assertEquals(sched2, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertTrue(gen2 > gen1)
+
+        val receiver = NotificationActionReceiver()
+
+        // Untagged cancel broadcast (missing/0 generation) must NOT cancel active schedule
+        val untaggedCancelIntent =
+            Intent(context, NotificationActionReceiver::class.java).apply {
+                putExtra(Constants.NOTIFICATION_ACTION, Constants.NOTIF_ACTION_CANCEL_AUTO_RESTART)
+            }
+        receiver.onReceive(context, untaggedCancelIntent)
+        assertEquals(sched2, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertEquals(0, cancelWorkCalls)
+        assertEquals(0, cancelNotifCalls)
+
+        // Stale cancel generation must NOT cancel newer schedule
+        val staleCancelIntent =
+            Intent(context, NotificationActionReceiver::class.java).apply {
+                putExtra(Constants.NOTIFICATION_ACTION, Constants.NOTIF_ACTION_CANCEL_AUTO_RESTART)
+                putExtra(VpnAutoRestartWorker.INPUT_SCHEDULE_GENERATION, gen1)
+            }
+        receiver.onReceive(context, staleCancelIntent)
+        assertEquals(sched2, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertEquals(0, cancelWorkCalls)
+        assertEquals(0, cancelNotifCalls)
+
+        // Matching cancel generation cancels the schedule
+        val cancelIntent =
+            Intent(context, NotificationActionReceiver::class.java).apply {
+                putExtra(Constants.NOTIFICATION_ACTION, Constants.NOTIF_ACTION_CANCEL_AUTO_RESTART)
+                putExtra(VpnAutoRestartWorker.INPUT_SCHEDULE_GENERATION, gen2)
+            }
+        receiver.onReceive(context, cancelIntent)
+        assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertEquals(1, cancelWorkCalls)
+        assertEquals(1, cancelNotifCalls)
+
+        // Restart-now broadcast is no longer handled in NotificationActionReceiver (no trampoline)
+        val sched3 = VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val gen3 = VpnAutoRestartManager.currentGeneration(persistentState)
+        cancelWorkCalls = 0
+        cancelNotifCalls = 0
+        val restartIntent =
+            Intent(context, NotificationActionReceiver::class.java).apply {
+                putExtra(Constants.NOTIFICATION_ACTION, Constants.NOTIF_ACTION_RESTART_VPN_NOW)
+                putExtra(VpnAutoRestartWorker.INPUT_SCHEDULE_GENERATION, gen3)
+            }
+        receiver.onReceive(context, restartIntent)
+        assertEquals(sched3, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertEquals(0, cancelWorkCalls)
+        assertEquals(0, cancelNotifCalls)
+        assertEquals(0, startVpnCalls)
     }
 
     @Test
@@ -691,6 +805,67 @@ class VpnAutoRestartTest {
         assertFalse(VpnAutoRestartManager.isAutoStartClaimValid(persistentState, gen2))
         assertEquals(1, cancelWorkCalls)
         assertEquals(1, cancelNotifCalls)
+    }
+
+    @Test
+    fun `22 - scheduled countdown notification is ongoing and routes via AppLockActivity with tokens`() {
+        VpnAutoRestartManager.resetTestHooks()
+        VpnAutoRestartManager.clockMs = { nowMs }
+        VpnAutoRestartManager.enqueueUniqueWork = { _, _, _ -> true }
+        persistentState.vpnAutoRestartMinutes = 30
+
+        val realCtx = RuntimeEnvironment.getApplication()
+        val scheduledAt = VpnAutoRestartManager.schedule(realCtx, persistentState, 30)
+        val expectedGen = VpnAutoRestartManager.currentGeneration(persistentState)
+        assertTrue(scheduledAt > 0L)
+        assertTrue(expectedGen > 0L)
+
+        val nm = realCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notif = shadowOf(nm).getNotification(Constants.NOTIF_ID_VPN_AUTO_RESTART)
+        assertNotNull(notif)
+        assertTrue((notif.flags and Notification.FLAG_ONGOING_EVENT) != 0)
+        assertEquals(scheduledAt, notif.`when`)
+        assertTrue(notif.extras.getBoolean(Notification.EXTRA_SHOW_WHEN, false))
+        assertTrue(notif.extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false))
+        assertTrue(notif.extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false))
+        val expectedTime =
+            android.text.format.DateFormat.getTimeFormat(realCtx).format(java.util.Date(scheduledAt))
+        val expectedText =
+            realCtx.getString(com.celzero.bravedns.R.string.notif_auto_restart_text, expectedTime)
+        val contentText = notif.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        assertEquals(expectedText, contentText)
+
+        val contentShadow = shadowOf(notif.contentIntent)
+        assertTrue(contentShadow.isActivityIntent)
+        assertEquals(AppLockActivity::class.java.name, contentShadow.savedIntent.component?.className)
+
+        assertEquals(2, notif.actions.size)
+        val restartShadow = shadowOf(notif.actions[0].actionIntent)
+        assertTrue(restartShadow.isActivityIntent)
+        assertEquals(AppLockActivity::class.java.name, restartShadow.savedIntent.component?.className)
+        assertEquals(
+            Constants.NOTIF_ACTION_RESTART_VPN_NOW,
+            restartShadow.savedIntent.getStringExtra(Constants.NOTIFICATION_ACTION)
+        )
+        assertEquals(
+            expectedGen,
+            restartShadow.savedIntent.getLongExtra(VpnAutoRestartWorker.INPUT_SCHEDULE_GENERATION, 0L)
+        )
+
+        val cancelShadow = shadowOf(notif.actions[1].actionIntent)
+        assertTrue(cancelShadow.isBroadcastIntent)
+        assertEquals(
+            NotificationActionReceiver::class.java.name,
+            cancelShadow.savedIntent.component?.className
+        )
+        assertEquals(
+            Constants.NOTIF_ACTION_CANCEL_AUTO_RESTART,
+            cancelShadow.savedIntent.getStringExtra(Constants.NOTIFICATION_ACTION)
+        )
+        assertEquals(
+            expectedGen,
+            cancelShadow.savedIntent.getLongExtra(VpnAutoRestartWorker.INPUT_SCHEDULE_GENERATION, 0L)
+        )
     }
 
     @Test
@@ -1129,7 +1304,7 @@ class VpnAutoRestartTest {
         VpnAutoRestartManager.clockMs = { nowMs }
         VpnAutoRestartManager.monotonicClockMs = { monoNowMs }
         VpnAutoRestartManager.hasTunnel = { false }
-        VpnAutoRestartManager.isActivationRequested = { false }
+        VpnAutoRestartManager.isStartInProgress = { false }
         VpnAutoRestartManager.prepareVpn = { null }
         VpnAutoRestartManager.hasLocalNetworkPermission = { true }
         VpnAutoRestartManager.startVpn = {
@@ -1244,5 +1419,777 @@ class VpnAutoRestartTest {
             androidx.preference.PreferenceManager.getDefaultSharedPreferences(context)
         assertFalse(defaultPrefs.contains(PersistentState.VPN_AUTO_RESTART_GENERATION))
         assertFalse(defaultPrefs.contains(PersistentState.VPN_AUTO_RESTART_SCHEDULED_AT_MS))
+    }
+
+    @Test
+    fun `36 - app lock omits Cancel action from notification and rejects cancel broadcast`() {
+        VpnAutoRestartManager.resetTestHooks()
+        VpnAutoRestartManager.clockMs = { nowMs }
+        VpnAutoRestartManager.enqueueUniqueWork = { _, _, _ -> true }
+        persistentState.vpnAutoRestartMinutes = 30
+        persistentState.biometricAuthType =
+            com.celzero.bravedns.ui.activity.MiscSettingsActivity.BioMetricType.IMMEDIATE.action
+
+        val realCtx = RuntimeEnvironment.getApplication()
+        val scheduledAt = VpnAutoRestartManager.schedule(realCtx, persistentState, 30)
+        val expectedGen = VpnAutoRestartManager.currentGeneration(persistentState)
+        assertTrue(scheduledAt > 0L)
+
+        val nm = realCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notif = shadowOf(nm).getNotification(Constants.NOTIF_ID_VPN_AUTO_RESTART)
+        assertNotNull(notif)
+        assertEquals(1, notif.actions.size)
+        val restartShadow = shadowOf(notif.actions[0].actionIntent)
+        assertEquals(AppLockActivity::class.java.name, restartShadow.savedIntent.component?.className)
+
+        // Held cancel broadcast must be rejected while app lock is enabled.
+        val receiver = NotificationActionReceiver()
+        val cancelIntent =
+            Intent(realCtx, NotificationActionReceiver::class.java).apply {
+                putExtra(Constants.NOTIFICATION_ACTION, Constants.NOTIF_ACTION_CANCEL_AUTO_RESTART)
+                putExtra(VpnAutoRestartWorker.INPUT_SCHEDULE_GENERATION, expectedGen)
+            }
+        receiver.onReceive(realCtx, cancelIntent)
+        assertEquals(scheduledAt, persistentState.getVpnAutoRestartScheduledAtMs())
+    }
+
+    @Test
+    fun `37 - fallback restart-now accepts issued one-time token once, rejects legacy -1L and replay`() {
+        persistentState.setVpnEnabled(true)
+        persistentState.setVpnAutoRestartScheduledAtMs(0L)
+
+        mockkObject(VpnController)
+        every { VpnController.hasTunnel() } returns false
+        every { VpnController.state() } returns VpnState(true, false, null)
+
+        val issuedToken = VpnAutoRestartManager.issueFallbackToken(context)
+        assertTrue("Issued fallback token must be < -1L", issuedToken < -1L)
+
+        val mockActivity = mockk<HomeScreenActivity>()
+        val fragment = spyk(HomeScreenFragment(), recordPrivateCalls = true)
+        every { fragment.isAdded } returns true
+        every { fragment.requireContext() } returns context
+        every { fragment.activity } returns mockActivity
+        every { fragment invokeNoArgs "updateAutoRestartBannerUi" } returns Unit
+        every { fragment invokeNoArgs "prepareAndStartVpn" } returns Unit
+
+        // Legacy public constant -1L must be rejected.
+        every { mockActivity.consumePendingAutoRestartNow() } returns -1L
+        every { VpnController.isStartCommandInProgress() } returns false
+        fragment.handlePendingAutoRestartNow()
+        verify(exactly = 0) { fragment invokeNoArgs "prepareAndStartVpn" }
+
+        // First use of issued token proceeds when no start is in progress.
+        every { mockActivity.consumePendingAutoRestartNow() } returns issuedToken
+        fragment.handlePendingAutoRestartNow()
+        verify(exactly = 1) { fragment invokeNoArgs "prepareAndStartVpn" }
+
+        // Replay of the same token must be rejected.
+        every { mockActivity.consumePendingAutoRestartNow() } returns issuedToken
+        fragment.handlePendingAutoRestartNow()
+        verify(exactly = 1) { fragment invokeNoArgs "prepareAndStartVpn" }
+
+        // Newly issued token is consumed even when start is in progress (does not call prepareAndStartVpn).
+        val secondToken = VpnAutoRestartManager.issueFallbackToken(context)
+        every { VpnController.isStartCommandInProgress() } returns true
+        every { mockActivity.consumePendingAutoRestartNow() } returns secondToken
+        fragment.handlePendingAutoRestartNow()
+        verify(exactly = 1) { fragment invokeNoArgs "prepareAndStartVpn" }
+    }
+
+    @Test
+    fun `38 - U14 autoAttempt attaches claim generation without self-cancelling and blocking stops invalidate it`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val gen = VpnAutoRestartManager.currentGeneration(persistentState)
+        assertTrue(gen > 0L)
+
+        val capturedIntents = mutableListOf<Intent>()
+        val startCtx =
+            object : ContextWrapper(context) {
+                override fun startForegroundService(service: Intent?): android.content.ComponentName? {
+                    if (service != null) capturedIntents.add(service)
+                    return null
+                }
+
+                override fun startService(service: Intent?): android.content.ComponentName? {
+                    if (service != null) capturedIntents.add(service)
+                    return null
+                }
+            }
+
+        // Execute auto-restart (clears scheduledAtMs while retaining generation == gen),
+        // then invoke VpnController.start(autoAttempt = true).
+        VpnAutoRestartManager.startVpn = { ctx -> VpnController.start(ctx, autoAttempt = true) }
+        val outcome = VpnAutoRestartManager.executeAutoRestart(startCtx, persistentState, gen)
+        assertEquals(RestartOutcome.STARTED, outcome)
+        assertEquals(1, capturedIntents.size)
+
+        val claimGen = capturedIntents[0].getLongExtra(BraveVPNService.EXTRA_AUTO_START_GENERATION, 0L)
+        assertEquals(gen, claimGen)
+        assertFalse(capturedIntents[0].hasExtra(BraveVPNService.EXTRA_SERVICE_START_EXPECTED_GEN))
+        assertTrue(
+            "VpnController.start(autoAttempt=true) must not invalidate its own claim",
+            VpnAutoRestartManager.isAutoStartClaimValid(persistentState, claimGen)
+        )
+
+        // Blocking stop reasons ("bkup", "revoked", "local-network-permission-denied") advance
+        // vpnAutoRestartGeneration and invalidate the queued auto-start claim.
+        for (reason in listOf("bkup", "revoked", "local-network-permission-denied")) {
+            VpnAutoRestartManager.schedule(context, persistentState, 60)
+            val activeGen = VpnAutoRestartManager.currentGeneration(persistentState)
+            assertTrue(VpnAutoRestartManager.isAutoStartClaimValid(persistentState, activeGen))
+            VpnAutoRestartManager.scheduleOnUserStop(
+                context,
+                persistentState,
+                reason = reason,
+                userInitiated = true
+            )
+            assertFalse(
+                "reason=$reason must invalidate auto-start claim",
+                VpnAutoRestartManager.isAutoStartClaimValid(persistentState, activeGen)
+            )
+        }
+    }
+
+    @Test
+    fun `39 - U03 VpnController attaches expected gen only when active and service_start preserves newer schedule`() {
+        val capturedIntents = mutableListOf<Intent>()
+        val startCtx =
+            object : ContextWrapper(context) {
+                override fun startForegroundService(service: Intent?): android.content.ComponentName? {
+                    if (service != null) capturedIntents.add(service)
+                    return null
+                }
+
+                override fun startService(service: Intent?): android.content.ComponentName? {
+                    if (service != null) capturedIntents.add(service)
+                    return null
+                }
+            }
+
+        // Idle manual start: always attaches EXTRA_SERVICE_START_EXPECTED_GEN (0L).
+        assertEquals(0L, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+        assertTrue(VpnController.start(startCtx, autoAttempt = false))
+        assertEquals(1, capturedIntents.size)
+        assertTrue(capturedIntents[0].hasExtra(BraveVPNService.EXTRA_SERVICE_START_EXPECTED_GEN))
+        assertEquals(
+            0L,
+            capturedIntents[0].getLongExtra(
+                BraveVPNService.EXTRA_SERVICE_START_EXPECTED_GEN,
+                VpnAutoRestartManager.NO_EXPECTED_GENERATION
+            )
+        )
+
+        // Active schedule with autoAttempt=true: attaches EXTRA_AUTO_START_GENERATION only
+        // without attaching EXTRA_SERVICE_START_EXPECTED_GEN or cancelling the claim.
+        capturedIntents.clear()
+        persistentState.vpnAutoRestartMinutes = 60
+        val sched1 = VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val gen1 = VpnAutoRestartManager.activeScheduledGeneration(persistentState)
+        assertTrue(gen1 > 0L)
+        assertTrue(VpnController.start(startCtx, autoAttempt = true))
+        assertEquals(1, capturedIntents.size)
+        assertFalse(capturedIntents[0].hasExtra(BraveVPNService.EXTRA_SERVICE_START_EXPECTED_GEN))
+        assertEquals(
+            gen1,
+            capturedIntents[0].getLongExtra(BraveVPNService.EXTRA_AUTO_START_GENERATION, 0L)
+        )
+        assertTrue(VpnAutoRestartManager.isAutoStartClaimValid(persistentState, gen1))
+        assertEquals(sched1, persistentState.getVpnAutoRestartScheduledAtMs())
+
+        // Newer schedule supersedes gen1; delayed service_start carrying gen1 must be a no-op.
+        val sched2 = VpnAutoRestartManager.schedule(context, persistentState, 120)
+        val gen2 = VpnAutoRestartManager.activeScheduledGeneration(persistentState)
+        assertTrue(gen2 > gen1)
+        assertFalse(
+            VpnAutoRestartManager.cancel(
+                context,
+                persistentState,
+                "service_start",
+                expectedGeneration = gen1
+            )
+        )
+        assertEquals(sched2, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertEquals(gen2, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+
+        // Manual start (autoAttempt=false) attaches gen2 and cancels it.
+        capturedIntents.clear()
+        assertTrue(VpnController.start(startCtx, autoAttempt = false))
+        assertEquals(1, capturedIntents.size)
+        assertEquals(
+            gen2,
+            capturedIntents[0].getLongExtra(BraveVPNService.EXTRA_SERVICE_START_EXPECTED_GEN, 0L)
+        )
+        assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertEquals(0L, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+    }
+
+    @Test
+    fun `40 - U16 handlePendingAutoRestartNow preserves schedule when tunnel is up and skips duplicate start`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        val sched1 = VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val gen1 = VpnAutoRestartManager.currentGeneration(persistentState)
+        assertTrue(sched1 > 0L)
+        assertTrue(gen1 > 0L)
+
+        mockkObject(VpnController)
+        every { VpnController.state() } returns VpnState(true, true, null)
+        every { VpnController.isStartCommandInProgress() } returns false
+
+        val mockActivity = mockk<HomeScreenActivity>()
+        val fragment = spyk(HomeScreenFragment(), recordPrivateCalls = true)
+        every { fragment.isAdded } returns true
+        every { fragment.requireContext() } returns context
+        every { fragment.activity } returns mockActivity
+        every { fragment invokeNoArgs "updateAutoRestartBannerUi" } returns Unit
+        every { fragment invokeNoArgs "prepareAndStartVpn" } returns Unit
+
+        // Tunnel still up: keep scheduled auto-restart intact and do not start again.
+        every { VpnController.hasTunnel() } returns true
+        every { mockActivity.consumePendingAutoRestartNow() } returns gen1
+        fragment.handlePendingAutoRestartNow()
+        assertEquals(sched1, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertEquals(gen1, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+        assertEquals(0, cancelWorkCalls)
+        verify(exactly = 0) { fragment invokeNoArgs "prepareAndStartVpn" }
+
+        // Tunnel down and autoStart already initiated: cancel schedule without duplicate start.
+        every { VpnController.hasTunnel() } returns false
+        every { mockActivity.consumePendingAutoRestartNow() } returns gen1
+        fragment.handlePendingAutoRestartNow(vpnStartAlreadyInitiated = true)
+        assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertEquals(0L, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+        assertEquals(1, cancelWorkCalls)
+        verify(exactly = 0) { fragment invokeNoArgs "prepareAndStartVpn" }
+
+        // Fallback token with autoStart already initiated: consume token without duplicate start.
+        val fallbackToken = VpnAutoRestartManager.issueFallbackToken(context)
+        every { mockActivity.consumePendingAutoRestartNow() } returns fallbackToken
+        fragment.handlePendingAutoRestartNow(vpnStartAlreadyInitiated = true)
+        assertFalse(VpnAutoRestartManager.consumeFallbackToken(context, fallbackToken))
+        verify(exactly = 0) { fragment invokeNoArgs "prepareAndStartVpn" }
+    }
+
+    @Test
+    fun `41 - start preserves stop race from gen 0 and nonzero`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        assertEquals(0L, VpnAutoRestartManager.currentGeneration(persistentState))
+        assertEquals(0L, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+
+        var triggerStopOnDispatch = true
+        var stopDispatchCount = 0
+        val racingCtx =
+            object : ContextWrapper(context) {
+                override fun startForegroundService(service: Intent?): android.content.ComponentName? {
+                    if (triggerStopOnDispatch) {
+                        triggerStopOnDispatch = false
+                        stopDispatchCount++
+                        VpnAutoRestartManager.scheduleOnUserStop(
+                            context,
+                            persistentState,
+                            reason = "user_stop",
+                            userInitiated = true
+                        )
+                    }
+                    return null
+                }
+
+                override fun startService(service: Intent?): android.content.ComponentName? {
+                    return startForegroundService(service)
+                }
+            }
+
+        // Case 1: idle at generation == 0L; stop arms generation 1 inside startForegroundService.
+        assertTrue(VpnController.start(racingCtx, autoAttempt = false))
+        assertEquals(1, stopDispatchCount)
+        assertTrue(persistentState.getVpnAutoRestartScheduledAtMs() > 0L)
+        val genAfterFirst = VpnAutoRestartManager.activeScheduledGeneration(persistentState)
+        assertTrue(genAfterFirst > 0L)
+
+        // Verify expectedGeneration = 0L is enforced as a real guard (not "no precondition").
+        assertFalse(
+            VpnAutoRestartManager.cancel(
+                context,
+                persistentState,
+                "stale_zero",
+                expectedGeneration = 0L
+            )
+        )
+        assertEquals(genAfterFirst, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+
+        // Cancel to reach post-cancel idle state (generation > 0L, scheduledAtMs == 0L).
+        assertTrue(VpnAutoRestartManager.cancel(context, persistentState, "reset"))
+        assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
+        val idleNonZeroGen = VpnAutoRestartManager.currentGeneration(persistentState)
+        assertTrue(idleNonZeroGen > 0L)
+
+        // Case 2: idle at generation > 0L; stop arms next generation inside startForegroundService.
+        triggerStopOnDispatch = true
+        assertTrue(VpnController.start(racingCtx, autoAttempt = false))
+        assertEquals(2, stopDispatchCount)
+        assertTrue(persistentState.getVpnAutoRestartScheduledAtMs() > 0L)
+        val genAfterSecond = VpnAutoRestartManager.activeScheduledGeneration(persistentState)
+        assertTrue(genAfterSecond > idleNonZeroGen)
+    }
+
+    @Test
+    fun `42 - stale auto-start updates startId and sticky state`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val staleGen = VpnAutoRestartManager.currentGeneration(persistentState)
+        // Advance generation so staleGen is no longer valid.
+        assertTrue(VpnAutoRestartManager.cancel(context, persistentState, "revoked"))
+        assertFalse(VpnAutoRestartManager.isAutoStartClaimValid(persistentState, staleGen))
+
+        val latestStartIdField =
+            BraveVPNService::class.java.getDeclaredField("latestStartId").apply {
+                isAccessible = true
+            }
+        val vpnAdapterField =
+            BraveVPNService::class.java.getDeclaredField("vpnAdapter").apply {
+                isAccessible = true
+            }
+        val activeStartJobField =
+            BraveVPNService::class.java.getDeclaredField("activeStartJob").apply {
+                isAccessible = true
+            }
+        val fgPromotedField =
+            BraveVPNService::class.java.getDeclaredField("isForegroundPromoted").apply {
+                isAccessible = true
+            }
+
+        fun staleIntent(svc: Service): Intent =
+            Intent(svc, BraveVPNService::class.java).apply {
+                putExtra(BraveVPNService.EXTRA_AUTO_START_GENERATION, staleGen)
+            }
+
+        // Active tunnel: record startId, do not stop, return START_STICKY.
+        val tunnelSvc = Robolectric.buildService(BraveVPNService::class.java).get()
+        val mockAdapter = mockk<GoVpnAdapter>()
+        every { mockAdapter.hasTunnel() } returns true
+        vpnAdapterField.set(tunnelSvc, mockAdapter)
+        assertEquals(Service.START_STICKY, tunnelSvc.onStartCommand(staleIntent(tunnelSvc), 0, 17))
+        assertEquals(17, latestStartIdField.getInt(tunnelSvc))
+        assertFalse(shadowOf(tunnelSvc).isStoppedBySelf)
+
+        // Start command in progress: record startId, do not stop, return START_STICKY.
+        val startingSvc = Robolectric.buildService(BraveVPNService::class.java).get()
+        val inFlightJob = CompletableDeferred<Unit>()
+        @Suppress("UNCHECKED_CAST")
+        (activeStartJobField.get(startingSvc) as AtomicReference<Job?>).set(inFlightJob)
+        try {
+            assertEquals(
+                Service.START_STICKY,
+                startingSvc.onStartCommand(staleIntent(startingSvc), 0, 23)
+            )
+            assertEquals(23, latestStartIdField.getInt(startingSvc))
+            assertFalse(shadowOf(startingSvc).isStoppedBySelf)
+        } finally {
+            inFlightJob.cancel()
+        }
+
+        // Neither tunnel nor start in progress: record startId, stopSelf(startId), START_NOT_STICKY.
+        val idleSvc = Robolectric.buildService(BraveVPNService::class.java).get()
+        (fgPromotedField.get(idleSvc) as AtomicBoolean).set(true)
+        assertEquals(Service.START_NOT_STICKY, idleSvc.onStartCommand(staleIntent(idleSvc), 0, 31))
+        assertEquals(31, latestStartIdField.getInt(idleSvc))
+        assertTrue(shadowOf(idleSvc).isStoppedBySelf)
+    }
+
+    @Test
+    fun `43 - start early returns guard concurrent stop gen`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        val rvpnField =
+            VpnController::class.java.getDeclaredField("rvpn").apply { isAccessible = true }
+        val mockSvc = mockk<BraveVPNService>()
+        try {
+            rvpnField.set(VpnController, mockSvc)
+
+            // hasTunnel() == true + autoAttempt=true must never cancel active schedule.
+            val sched1 = VpnAutoRestartManager.schedule(context, persistentState, 60)
+            val gen1 = VpnAutoRestartManager.activeScheduledGeneration(persistentState)
+            every { mockSvc.hasTunnel() } returns true
+            every { mockSvc.isStartCommandInProgress() } returns false
+            assertTrue(VpnController.start(context, autoAttempt = true))
+            assertEquals(sched1, persistentState.getVpnAutoRestartScheduledAtMs())
+            assertEquals(gen1, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+
+            // autoAttempt=true + isStartCommandInProgress() must never cancel active schedule.
+            every { mockSvc.hasTunnel() } returns false
+            every { mockSvc.isStartCommandInProgress() } returns true
+            assertTrue(VpnController.start(context, autoAttempt = true))
+            assertEquals(sched1, persistentState.getVpnAutoRestartScheduledAtMs())
+            assertEquals(gen1, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+
+            // hasTunnel() == true + autoAttempt=false cancels matching observed generation.
+            every { mockSvc.hasTunnel() } returns true
+            every { mockSvc.isStartCommandInProgress() } returns false
+            assertTrue(VpnController.start(context, autoAttempt = false))
+            assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
+            assertEquals(0L, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+
+            // hasTunnel() == true + autoAttempt=false preserves a newer stop armed before cancel().
+            val sched2 = VpnAutoRestartManager.schedule(context, persistentState, 60)
+            val gen2 = VpnAutoRestartManager.activeScheduledGeneration(persistentState)
+            val spyState = spyk(persistentState)
+            var racedStop = false
+            every { spyState.setVpnEnabled(true) } answers {
+                callOriginal()
+                if (!racedStop) {
+                    racedStop = true
+                    VpnAutoRestartManager.scheduleOnUserStop(
+                        context,
+                        persistentState,
+                        reason = "user_stop",
+                        userInitiated = true
+                    )
+                }
+            }
+            VpnController.setPersistentStateForTest(spyState)
+            assertTrue(VpnController.start(context, autoAttempt = false))
+            assertTrue(racedStop)
+            val genAfterRace = VpnAutoRestartManager.activeScheduledGeneration(persistentState)
+            assertTrue("Newer stop generation must survive early return", genAfterRace > gen2)
+            assertTrue(persistentState.getVpnAutoRestartScheduledAtMs() >= sched2)
+        } finally {
+            rvpnField.set(VpnController, null)
+            VpnController.setPersistentStateForTest(persistentState)
+        }
+    }
+
+    @Test
+    fun `44 - direct os start cancels schedule and guards race`() {
+        val extraModule = module { single<EventLogger> { mockk(relaxed = true) } }
+        loadKoinModules(extraModule)
+        val activeStartJobField =
+            BraveVPNService::class.java.getDeclaredField("activeStartJob").apply {
+                isAccessible = true
+            }
+        val notifMgrField =
+            BraveVPNService::class.java.getDeclaredField("notificationManager").apply {
+                isAccessible = true
+            }
+        val runStartMethod =
+            BraveVPNService::class.java
+                .getDeclaredMethod(
+                    "runStartCommand",
+                    Int::class.javaPrimitiveType,
+                    Long::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                    Long::class.javaPrimitiveType
+                )
+                .apply { isAccessible = true }
+
+        val nm =
+            RuntimeEnvironment.getApplication()
+                .getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        fun buildCoalescingSvc(): Pair<BraveVPNService, CompletableDeferred<Unit>> {
+            val raw = Robolectric.buildService(BraveVPNService::class.java).get()
+            notifMgrField.set(raw, nm)
+            val job = CompletableDeferred<Unit>()
+            @Suppress("UNCHECKED_CAST")
+            (activeStartJobField.get(raw) as AtomicReference<Job?>).set(job)
+            val svc = spyk(raw, recordPrivateCalls = true)
+            every { svc invoke "updateNotificationBuilder" withArguments listOf(any<Boolean>()) } returns
+                Notification()
+            return svc to job
+        }
+
+        try {
+            persistentState.vpnAutoRestartMinutes = 60
+
+            // 1. Direct START_STICKY null intent cancels active schedule and fallback token.
+            VpnAutoRestartManager.schedule(context, persistentState, 60)
+            val stickyFallback = VpnAutoRestartManager.issueFallbackToken(context)
+            assertTrue(stickyFallback < -1L)
+            val (stickySvc, stickyJob) = buildCoalescingSvc()
+            try {
+                assertEquals(Service.START_STICKY, stickySvc.onStartCommand(null, 0, 101))
+                assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
+                assertEquals(0L, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+                assertFalse(VpnAutoRestartManager.consumeFallbackToken(context, stickyFallback))
+            } finally {
+                stickyJob.cancel()
+            }
+
+            // 2. Direct Always-On VPN SERVICE_INTERFACE intent cancels active schedule and token.
+            VpnAutoRestartManager.schedule(context, persistentState, 60)
+            val alwaysOnFallback = VpnAutoRestartManager.issueFallbackToken(context)
+            assertTrue(alwaysOnFallback < -1L)
+            val (alwaysOnSvc, alwaysOnJob) = buildCoalescingSvc()
+            try {
+                val alwaysOnIntent = Intent(VpnService.SERVICE_INTERFACE)
+                assertEquals(
+                    Service.START_STICKY,
+                    alwaysOnSvc.onStartCommand(alwaysOnIntent, 0, 102)
+                )
+                assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
+                assertEquals(0L, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+                assertFalse(VpnAutoRestartManager.consumeFallbackToken(context, alwaysOnFallback))
+            } finally {
+                alwaysOnJob.cancel()
+            }
+
+            // 3. Generation 0L is treated as a real expected generation (not NO_EXPECTED_GENERATION).
+            val zeroState = PersistentState(context)
+            context
+                .getSharedPreferences(
+                    PersistentState.VPN_AUTO_RESTART_STATE_PREFS,
+                    Context.MODE_PRIVATE
+                )
+                .edit()
+                .putLong(PersistentState.VPN_AUTO_RESTART_GENERATION, 0L)
+                .putLong(PersistentState.VPN_AUTO_RESTART_SCHEDULED_AT_MS, nowMs + 60_000L)
+                .commit()
+            assertEquals(0L, VpnAutoRestartManager.currentGeneration(zeroState))
+            val zeroFallback = VpnAutoRestartManager.issueFallbackToken(context)
+            val (zeroSvc, zeroJob) = buildCoalescingSvc()
+            try {
+                runStartMethod.invoke(zeroSvc, 103, 1L, false, 0L)
+                assertEquals(0L, persistentState.getVpnAutoRestartScheduledAtMs())
+                assertEquals(1L, VpnAutoRestartManager.currentGeneration(persistentState))
+                assertFalse(VpnAutoRestartManager.consumeFallbackToken(context, zeroFallback))
+            } finally {
+                zeroJob.cancel()
+            }
+
+            // 4. Newer stop armed after onStartCommand snapshot survives runStartCommand cancel.
+            val schedNew = VpnAutoRestartManager.schedule(context, persistentState, 60)
+            val genNew = VpnAutoRestartManager.activeScheduledGeneration(persistentState)
+            assertTrue(genNew > 0L)
+            val (raceSvc, raceJob) = buildCoalescingSvc()
+            try {
+                runStartMethod.invoke(raceSvc, 104, 2L, false, genNew - 1L)
+                assertEquals(schedNew, persistentState.getVpnAutoRestartScheduledAtMs())
+                assertEquals(genNew, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+            } finally {
+                raceJob.cancel()
+            }
+        } finally {
+            unloadKoinModules(extraModule)
+        }
+    }
+
+    @Test
+    fun `45 - fallback token commits and start guard`() {
+        val failingEditor = mockk<SharedPreferences.Editor>(relaxed = true)
+        every { failingEditor.putLong(any(), any()) } returns failingEditor
+        every { failingEditor.remove(any()) } returns failingEditor
+        every { failingEditor.commit() } returns false
+        val failingPrefs = mockk<SharedPreferences>()
+        every { failingPrefs.edit() } returns failingEditor
+        every { failingPrefs.getLong(any(), any()) } answers {
+            val key = firstArg<String>()
+            val def = secondArg<Long>()
+            context
+                .getSharedPreferences("vpn_auto_restart_fallback", Context.MODE_PRIVATE)
+                .getLong(key, def)
+        }
+        val failingCtx =
+            object : ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =
+                    if (name == "vpn_auto_restart_fallback") {
+                        failingPrefs
+                    } else {
+                        super.getSharedPreferences(name, mode)
+                    }
+            }
+
+        // issueFallbackToken returns 0L when commit() fails.
+        assertEquals(0L, VpnAutoRestartManager.issueFallbackToken(failingCtx))
+
+        // consumeFallbackToken fails closed when remove().commit() returns false.
+        val validToken = VpnAutoRestartManager.issueFallbackToken(context)
+        assertTrue(validToken < -1L)
+        assertFalse(VpnAutoRestartManager.consumeFallbackToken(failingCtx, validToken))
+
+        // executeAutoRestart clears any stale fallback token when consuming a schedule.
+        persistentState.vpnAutoRestartMinutes = 60
+        VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val gen = VpnAutoRestartManager.currentGeneration(persistentState)
+        val staleToken = VpnAutoRestartManager.issueFallbackToken(context)
+        assertTrue(staleToken < -1L)
+        assertEquals(
+            RestartOutcome.STARTED,
+            VpnAutoRestartManager.executeAutoRestart(context, persistentState, gen)
+        )
+        assertFalse(VpnAutoRestartManager.consumeFallbackToken(context, staleToken))
+
+        // handlePendingAutoRestartNow preserves schedule when start command is in progress.
+        val sched = VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val activeGen = VpnAutoRestartManager.currentGeneration(persistentState)
+        mockkObject(VpnController)
+        every { VpnController.hasTunnel() } returns false
+        every { VpnController.isStartCommandInProgress() } returns true
+        every { VpnController.state() } returns VpnState(true, false, null)
+
+        val mockActivity = mockk<HomeScreenActivity>()
+        val fragment = spyk(HomeScreenFragment(), recordPrivateCalls = true)
+        every { fragment.isAdded } returns true
+        every { fragment.requireContext() } returns context
+        every { fragment.activity } returns mockActivity
+        every { fragment invokeNoArgs "updateAutoRestartBannerUi" } returns Unit
+        every { fragment invokeNoArgs "prepareAndStartVpn" } returns Unit
+        every { mockActivity.consumePendingAutoRestartNow() } returns activeGen
+
+        fragment.handlePendingAutoRestartNow()
+        assertEquals(sched, persistentState.getVpnAutoRestartScheduledAtMs())
+        assertEquals(activeGen, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
+        verify(exactly = 0) { fragment invokeNoArgs "prepareAndStartVpn" }
+    }
+
+    @Test
+    fun `46 - auto-start re-validates claim after stop flag`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        persistentState.setVpnEnabled(false)
+        VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val claimGen = VpnAutoRestartManager.currentGeneration(persistentState)
+        assertTrue(VpnAutoRestartManager.isAutoStartClaimValid(persistentState, claimGen))
+
+        val latestStartIdField =
+            BraveVPNService::class.java.getDeclaredField("latestStartId").apply {
+                isAccessible = true
+            }
+        val vpnStopRequestedField =
+            BraveVPNService::class.java.getDeclaredField("vpnStopRequested").apply {
+                isAccessible = true
+            }
+        val startGenField =
+            BraveVPNService::class.java.getDeclaredField("startGeneration").apply {
+                isAccessible = true
+            }
+        val fgPromotedField =
+            BraveVPNService::class.java.getDeclaredField("isForegroundPromoted").apply {
+                isAccessible = true
+            }
+        val activeStartJobField =
+            BraveVPNService::class.java.getDeclaredField("activeStartJob").apply {
+                isAccessible = true
+            }
+        val notifMgrField =
+            BraveVPNService::class.java.getDeclaredField("notificationManager").apply {
+                isAccessible = true
+            }
+
+        val nm =
+            RuntimeEnvironment.getApplication()
+                .getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val raw = Robolectric.buildService(BraveVPNService::class.java).get()
+        notifMgrField.set(raw, nm)
+        val stopFlag = vpnStopRequestedField.get(raw) as AtomicBoolean
+        val startGen = startGenField.get(raw) as AtomicLong
+        val fgPromoted = fgPromotedField.get(raw) as AtomicBoolean
+        @Suppress("UNCHECKED_CAST")
+        val activeStartJob = activeStartJobField.get(raw) as AtomicReference<Job?>
+        val genBefore = startGen.get()
+
+        // Simulate a concurrent blocking stop (gen bump -> vpnStopRequested=true) landing
+        // after the initial claim check and before getAndSet(false).
+        val svc = spyk(raw, recordPrivateCalls = true)
+        every { svc invoke "updateNotificationBuilder" withArguments listOf(any<Boolean>()) } answers {
+            VpnAutoRestartManager.scheduleOnUserStop(
+                context,
+                persistentState,
+                reason = "bkup",
+                userInitiated = true
+            )
+            stopFlag.set(true)
+            Notification()
+        }
+
+        val autoStartIntent =
+            Intent(svc, BraveVPNService::class.java).apply {
+                putExtra(BraveVPNService.EXTRA_AUTO_START_GENERATION, claimGen)
+            }
+
+        assertEquals(Service.START_NOT_STICKY, svc.onStartCommand(autoStartIntent, 0, 201))
+        assertEquals(201, latestStartIdField.getInt(svc))
+        assertTrue("Pending stop flag must be restored", stopFlag.get())
+        assertEquals("startGeneration must not advance on rejected claim", genBefore, startGen.get())
+        assertFalse("Foreground flag must be cleared on stop", fgPromoted.get())
+        assertTrue(shadowOf(svc).isStoppedBySelf)
+        assertFalse("setVpnEnabled(true) must be skipped", persistentState.getVpnEnabled())
+        assertEquals(null, activeStartJob.get())
+    }
+
+    @Test
+    fun `47 - auto-start race keeps sticky when start active`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        persistentState.setVpnEnabled(false)
+        VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val claimGen = VpnAutoRestartManager.currentGeneration(persistentState)
+
+        val latestStartIdField =
+            BraveVPNService::class.java.getDeclaredField("latestStartId").apply {
+                isAccessible = true
+            }
+        val vpnStopRequestedField =
+            BraveVPNService::class.java.getDeclaredField("vpnStopRequested").apply {
+                isAccessible = true
+            }
+        val startGenField =
+            BraveVPNService::class.java.getDeclaredField("startGeneration").apply {
+                isAccessible = true
+            }
+        val fgPromotedField =
+            BraveVPNService::class.java.getDeclaredField("isForegroundPromoted").apply {
+                isAccessible = true
+            }
+        val activeStartJobField =
+            BraveVPNService::class.java.getDeclaredField("activeStartJob").apply {
+                isAccessible = true
+            }
+        val notifMgrField =
+            BraveVPNService::class.java.getDeclaredField("notificationManager").apply {
+                isAccessible = true
+            }
+
+        val nm =
+            RuntimeEnvironment.getApplication()
+                .getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val raw = Robolectric.buildService(BraveVPNService::class.java).get()
+        notifMgrField.set(raw, nm)
+        val stopFlag = vpnStopRequestedField.get(raw) as AtomicBoolean
+        val startGen = startGenField.get(raw) as AtomicLong
+        val fgPromoted = fgPromotedField.get(raw) as AtomicBoolean
+        val genBefore = startGen.get()
+        val inFlightJob = CompletableDeferred<Unit>()
+        @Suppress("UNCHECKED_CAST")
+        (activeStartJobField.get(raw) as AtomicReference<Job?>).set(inFlightJob)
+
+        val svc = spyk(raw, recordPrivateCalls = true)
+        every { svc invoke "updateNotificationBuilder" withArguments listOf(any<Boolean>()) } answers {
+            VpnAutoRestartManager.scheduleOnUserStop(
+                context,
+                persistentState,
+                reason = "revoked",
+                userInitiated = true
+            )
+            stopFlag.set(true)
+            Notification()
+        }
+
+        val autoStartIntent =
+            Intent(svc, BraveVPNService::class.java).apply {
+                putExtra(BraveVPNService.EXTRA_AUTO_START_GENERATION, claimGen)
+            }
+
+        try {
+            assertEquals(Service.START_STICKY, svc.onStartCommand(autoStartIntent, 0, 202))
+            assertEquals(202, latestStartIdField.getInt(svc))
+            assertTrue("Pending stop flag must be restored", stopFlag.get())
+            assertEquals(genBefore, startGen.get())
+            assertTrue("Foreground flag must stay set while start job is active", fgPromoted.get())
+            assertFalse(shadowOf(svc).isStoppedBySelf)
+            assertFalse(persistentState.getVpnEnabled())
+        } finally {
+            inFlightJob.cancel()
+        }
     }
 }
