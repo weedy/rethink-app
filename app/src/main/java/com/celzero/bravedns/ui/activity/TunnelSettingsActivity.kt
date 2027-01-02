@@ -934,6 +934,7 @@ class TunnelSettingsActivity : BaseActivity() {
                 b.dividerPtrans.visibility = View.VISIBLE
             }
             InternetProtocol.ALWAYSv46.id -> {
+                // Connectivity checks apply only to Auto (IPv46); ALWAYSv46 statically routes both stacks.
                 b.genSettingsIpDesc.text =
                     getString(
                         R.string.settings_selected_ip_desc,
@@ -1033,7 +1034,7 @@ class TunnelSettingsActivity : BaseActivity() {
             persistentState.internetProtocolType = protocolType.id
 
             // enable experimental-dependent settings for ALWAYSv46 (experimental)
-            if (protocolType.id == InternetProtocol.ALWAYSv46.id) {
+            if (protocolType.isAlwaysV46()) {
                 if (persistentState.enableStabilityDependentSettings()) {
                     SnackbarHelper.showStabilityProgram(window.decorView, persistentState)
                 }
