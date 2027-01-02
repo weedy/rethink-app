@@ -20,6 +20,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.ContextCompat
@@ -27,11 +28,15 @@ import com.celzero.bravedns.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -45,6 +50,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.EnumMap
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
@@ -92,10 +98,14 @@ object FlightRecorder {
     @Volatile
     private var appContext: Context? = null
 
+    @Volatile
+    private var autoCaptureEnabled: Boolean = true
+
     private val engine: FlightRecorderEngine =
         FlightRecorderEngine(
             enabled = { BuildConfig.ENABLE_FLIGHT_RECORDER },
             clockMs = { System.currentTimeMillis() },
+            monotonicClockMs = { SystemClock.elapsedRealtime() },
             dirProvider = {
                 val ctx = appContext ?: return@FlightRecorderEngine null
                 resolveArchiveDir(ctx)
@@ -104,8 +114,33 @@ object FlightRecorder {
             logcatRunner = { outFile, hasReadLogs -> runLogcatDump(outFile, hasReadLogs) },
             maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
             defaultCooldownMs = DEFAULT_COOLDOWN_MS,
-            metaProvider = { buildDefaultMeta() }
+            metaProvider = { buildDefaultMeta() },
+            autoEnabled = { autoCaptureEnabled }
         )
+
+    /**
+     * Enables or disables automatic (non-manual) flight recorder captures at runtime.
+     * Turning it off immediately cancels any delayed automatic captures still queued.
+     */
+    fun setAutoCaptureEnabled(enabled: Boolean) {
+        if (!BuildConfig.ENABLE_FLIGHT_RECORDER) return
+        val toCancel =
+            synchronized(engine.stateLock) {
+                autoCaptureEnabled = enabled
+                if (!enabled) {
+                    engine.drainPendingAutoCapturesLocked()
+                } else {
+                    emptyList()
+                }
+            }
+        toCancel.forEach { it.cancel() }
+    }
+
+    /** Returns whether automatic (non-manual) flight recorder captures are enabled at runtime. */
+    fun isAutoCaptureEnabled(): Boolean {
+        if (!BuildConfig.ENABLE_FLIGHT_RECORDER) return false
+        return autoCaptureEnabled
+    }
 
     /** Returns all `flightrec_*.zip` archives sorted newest-first. */
     fun listArchives(): List<File> {
@@ -150,6 +185,49 @@ object FlightRecorder {
     fun init(context: Context) {
         if (!BuildConfig.ENABLE_FLIGHT_RECORDER) return
         appContext = context.applicationContext
+    }
+
+    /**
+     * Requests an asynchronous logcat snapshot for [reason].
+     *
+     * Respects per-reason cooldown (except [TriggerReason.MANUAL]) and coalesces duplicate
+     * delayed captures for the same [TriggerReason] while one is already pending.
+     */
+    fun snapshot(
+        reason: TriggerReason,
+        delayMs: Long = 0L,
+        detail: String? = null
+    ) {
+        if (!BuildConfig.ENABLE_FLIGHT_RECORDER) return
+        engine.snapshot(reason, delayMs, detail)
+    }
+
+    /**
+     * Runs a snapshot on [Dispatchers.IO] and returns the created zip file, or `null` if disabled,
+     * cooled down, uninitialized, or capture failed. Used by the About screen "Save logs" action.
+     */
+    suspend fun snapshotNow(
+        reason: TriggerReason,
+        detail: String? = null
+    ): File? {
+        if (!BuildConfig.ENABLE_FLIGHT_RECORDER) return null
+        return engine.snapshotNow(reason, detail)
+    }
+
+    /**
+     * Counts a hot-path event toward a sliding-window burst trigger.
+     * Triggers [snapshot] and resets the window once [threshold] events occur within [windowMs].
+     * Safe to call in plain JVM/Robolectric tests without calling [init].
+     */
+    fun recordBurst(
+        reason: TriggerReason,
+        threshold: Int,
+        windowMs: Long,
+        delayMs: Long = 0L,
+        detail: String? = null
+    ) {
+        if (!BuildConfig.ENABLE_FLIGHT_RECORDER) return
+        engine.recordBurst(reason, threshold, windowMs, delayMs, detail)
     }
 
     /**
@@ -389,9 +467,209 @@ internal class FlightRecorderEngine(
     private val metaProvider: () -> Map<String, String> = { emptyMap() },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val autoEnabled: () -> Boolean = { true }
+    private val autoEnabled: () -> Boolean = { true },
+    private val monotonicClockMs: () -> Long = clockMs
 ) {
+    internal val stateLock = Any()
     private val captureMutex = Mutex()
+    private val lastTriggerMs =
+        EnumMap<FlightRecorder.TriggerReason, Long>(FlightRecorder.TriggerReason::class.java)
+    private val pendingJobs =
+        EnumMap<FlightRecorder.TriggerReason, Job>(FlightRecorder.TriggerReason::class.java)
+    private val burstWindows =
+        EnumMap<FlightRecorder.TriggerReason, ArrayDeque<Long>>(
+            FlightRecorder.TriggerReason::class.java
+        )
+
+    /** Schedules an immediate or delayed snapshot subject to cooldown and coalescing. */
+    fun snapshot(
+        reason: FlightRecorder.TriggerReason,
+        delayMs: Long = 0L,
+        detail: String? = null
+    ) {
+        if (!enabled()) return
+        if (reason != FlightRecorder.TriggerReason.MANUAL && !autoEnabled()) return
+
+        val shouldLaunchImmediate: Boolean
+        var immediateStamp: Pair<Long, Long?>? = null
+        synchronized(stateLock) {
+            if (reason != FlightRecorder.TriggerReason.MANUAL && !autoEnabled()) return
+            val now = monotonicClockMs()
+            // Coalesce duplicate delayed captures for the same trigger reason while pending.
+            if (delayMs > 0L && pendingJobs[reason]?.isActive == true) {
+                return
+            }
+            if (isCoolingDownLocked(reason, now)) {
+                return
+            }
+            if (delayMs > 0L) {
+                lateinit var job: Job
+                job =
+                    scope.launch(start = CoroutineStart.LAZY) {
+                        try {
+                            delay(delayMs)
+                            var stampedAtMs: Long? = null
+                            var previousTriggerMs: Long? = null
+                            val proceed =
+                                synchronized(stateLock) {
+                                    if (reason != FlightRecorder.TriggerReason.MANUAL && !autoEnabled()) {
+                                        false
+                                    } else {
+                                        val wakeNow = monotonicClockMs()
+                                        if (isCoolingDownLocked(reason, wakeNow)) {
+                                            false
+                                        } else {
+                                            previousTriggerMs = markTriggeredLocked(reason, wakeNow)
+                                            stampedAtMs = wakeNow
+                                            true
+                                        }
+                                    }
+                                }
+                            if (proceed) {
+                                var attempted = false
+                                try {
+                                    val outcome = captureOutcome(reason, detail)
+                                    attempted = outcome.attempted
+                                } finally {
+                                    if (!attempted) {
+                                        stampedAtMs?.let {
+                                            rollbackCooldown(reason, it, previousTriggerMs)
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            // Keep job registered while waiting on captureMutex so
+                            // cancelPendingAutoCaptures() can still cancel it; only clear if
+                            // this entry has not been replaced by a newer job.
+                            synchronized(stateLock) {
+                                if (pendingJobs[reason] === job) {
+                                    pendingJobs.remove(reason)
+                                }
+                            }
+                        }
+                    }
+                pendingJobs[reason] = job
+                job.start()
+                shouldLaunchImmediate = false
+            } else {
+                val previous = markTriggeredLocked(reason, now)
+                immediateStamp = now to previous
+                shouldLaunchImmediate = true
+            }
+        }
+
+        if (shouldLaunchImmediate) {
+            val stamp = immediateStamp
+            scope.launch {
+                var attempted = false
+                try {
+                    val outcome = captureOutcome(reason, detail)
+                    attempted = outcome.attempted
+                } finally {
+                    if (!attempted && stamp != null) {
+                        rollbackCooldown(reason, stamp.first, stamp.second)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Executes a snapshot immediately on [ioDispatcher] and returns the resulting archive. */
+    suspend fun snapshotNow(
+        reason: FlightRecorder.TriggerReason,
+        detail: String? = null
+    ): File? {
+        if (!enabled()) return null
+        if (reason != FlightRecorder.TriggerReason.MANUAL && !autoEnabled()) return null
+        var stampedAtMs: Long? = null
+        var previousTriggerMs: Long? = null
+        val allowed =
+            synchronized(stateLock) {
+                if (reason != FlightRecorder.TriggerReason.MANUAL && !autoEnabled()) {
+                    false
+                } else {
+                    val now = monotonicClockMs()
+                    if (isCoolingDownLocked(reason, now)) {
+                        false
+                    } else {
+                        previousTriggerMs = markTriggeredLocked(reason, now)
+                        stampedAtMs = now
+                        true
+                    }
+                }
+            }
+        if (!allowed) return null
+        var attempted = false
+        try {
+            val outcome = captureOutcome(reason, detail)
+            attempted = outcome.attempted
+            return outcome.file
+        } finally {
+            if (!attempted) {
+                stampedAtMs?.let { rollbackCooldown(reason, it, previousTriggerMs) }
+            }
+        }
+    }
+
+    /** Records an event in a sliding window and fires [snapshot] once [threshold] is reached. */
+    fun recordBurst(
+        reason: FlightRecorder.TriggerReason,
+        threshold: Int,
+        windowMs: Long,
+        delayMs: Long = 0L,
+        detail: String? = null
+    ) {
+        if (!enabled()) return
+        if (reason != FlightRecorder.TriggerReason.MANUAL && !autoEnabled()) return
+        if (threshold <= 0 || windowMs < 0L) return
+
+        val shouldTrigger =
+            synchronized(stateLock) {
+                if (reason != FlightRecorder.TriggerReason.MANUAL && !autoEnabled()) return
+                val now = monotonicClockMs()
+                val timestamps = burstWindows.getOrPut(reason) { ArrayDeque() }
+                // Reset on backward monotonic-clock jumps.
+                if (timestamps.isNotEmpty() && now < timestamps.last()) {
+                    timestamps.clear()
+                }
+                while (timestamps.isNotEmpty() && (now - timestamps.first()) > windowMs) {
+                    timestamps.removeFirst()
+                }
+                timestamps.addLast(now)
+                if (timestamps.size >= threshold) {
+                    burstWindows.remove(reason)
+                    true
+                } else {
+                    false
+                }
+            }
+
+        if (shouldTrigger) {
+            snapshot(reason, delayMs, detail)
+        }
+    }
+
+    /** Drains pending automatic (non-MANUAL) jobs and burst windows; caller must hold [stateLock]. */
+    internal fun drainPendingAutoCapturesLocked(): List<Job> {
+        val toCancel = mutableListOf<Job>()
+        val iter = pendingJobs.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key != FlightRecorder.TriggerReason.MANUAL) {
+                toCancel.add(entry.value)
+                iter.remove()
+            }
+        }
+        burstWindows.entries.removeAll { it.key != FlightRecorder.TriggerReason.MANUAL }
+        return toCancel
+    }
+
+    /** Cancels any pending delayed jobs scheduled for automatic (non-MANUAL) trigger reasons. */
+    fun cancelPendingAutoCaptures() {
+        val toCancel = synchronized(stateLock) { drainPendingAutoCapturesLocked() }
+        toCancel.forEach { it.cancel() }
+    }
 
     /** Returns the configured archive directory, or `null` when unavailable. */
     fun getArchiveDir(): File? = dirProvider()
@@ -423,19 +701,67 @@ internal class FlightRecorderEngine(
         return deleted
     }
 
+    /** Cancels pending delayed jobs and clears cooldown/burst state (for unit tests). */
+    @VisibleForTesting
+    internal fun reset() {
+        synchronized(stateLock) {
+            pendingJobs.values.forEach { it.cancel() }
+            pendingJobs.clear()
+            lastTriggerMs.clear()
+            burstWindows.clear()
+        }
+    }
+
+    private fun isCoolingDownLocked(reason: FlightRecorder.TriggerReason, nowMs: Long): Boolean {
+        if (reason == FlightRecorder.TriggerReason.MANUAL) return false
+        val last = lastTriggerMs[reason] ?: return false
+        val elapsed = nowMs - last
+        return elapsed in 0L until defaultCooldownMs
+    }
+
+    private fun markTriggeredLocked(reason: FlightRecorder.TriggerReason, nowMs: Long): Long? {
+        if (reason == FlightRecorder.TriggerReason.MANUAL) return null
+        return lastTriggerMs.put(reason, nowMs)
+    }
+
+    private fun rollbackCooldown(
+        reason: FlightRecorder.TriggerReason,
+        stampedAtMs: Long,
+        previousMs: Long?
+    ) {
+        if (reason == FlightRecorder.TriggerReason.MANUAL) return
+        synchronized(stateLock) {
+            if (lastTriggerMs[reason] == stampedAtMs) {
+                if (previousMs == null) {
+                    lastTriggerMs.remove(reason)
+                } else {
+                    lastTriggerMs[reason] = previousMs
+                }
+            }
+        }
+    }
+
+    private class CaptureOutcome(val file: File?, val attempted: Boolean)
+
+    @VisibleForTesting
     internal suspend fun captureInternal(
         reason: FlightRecorder.TriggerReason,
         detail: String?
-    ): File? =
+    ): File? = captureOutcome(reason, detail).file
+
+    private suspend fun captureOutcome(
+        reason: FlightRecorder.TriggerReason,
+        detail: String?
+    ): CaptureOutcome =
         withContext(ioDispatcher) {
             captureMutex.withLock {
-                if (!enabled()) return@withLock null
+                if (!enabled()) return@withLock CaptureOutcome(null, attempted = false)
                 if (reason != FlightRecorder.TriggerReason.MANUAL && !autoEnabled()) {
-                    return@withLock null
+                    return@withLock CaptureOutcome(null, attempted = false)
                 }
-                val dir = dirProvider() ?: return@withLock null
+                val dir = dirProvider() ?: return@withLock CaptureOutcome(null, attempted = false)
                 if (!dir.exists() && !dir.mkdirs()) {
-                    return@withLock null
+                    return@withLock CaptureOutcome(null, attempted = true)
                 }
                 pruneStaleTempFiles(dir)
 
@@ -453,7 +779,7 @@ internal class FlightRecorderEngine(
                         currentCoroutineContext().ensureActive()
                     }
                     if (!ok) {
-                        return@withLock null
+                        return@withLock CaptureOutcome(null, attempted = true)
                     }
 
                     writeZipArchive(
@@ -466,17 +792,17 @@ internal class FlightRecorderEngine(
                     )
 
                     if (!moveAtomically(tmpZipFile, targetFile)) {
-                        return@withLock null
+                        return@withLock CaptureOutcome(null, attempted = true)
                     }
 
                     pruneBySizeOnly(dir, keepFile = targetFile)
-                    targetFile
+                    CaptureOutcome(targetFile, attempted = true)
                 } catch (e: CancellationException) {
                     Thread.interrupted()
                     throw e
                 } catch (e: Exception) {
                     Logger.w("FlightRecorder", "snapshot failed for ${reason.slug}: ${e.message}", e)
-                    null
+                    CaptureOutcome(null, attempted = true)
                 } finally {
                     runCatching { if (rawLogFile.exists()) rawLogFile.delete() }
                     runCatching { if (tmpZipFile.exists()) tmpZipFile.delete() }
