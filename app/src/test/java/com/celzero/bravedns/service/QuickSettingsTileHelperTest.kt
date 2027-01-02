@@ -61,6 +61,8 @@ class QuickSettingsTileHelperTest {
         context = RuntimeEnvironment.getApplication()
         val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
         Shadows.shadowOf(uiModeManager).setCurrentModeType(Configuration.UI_MODE_TYPE_NORMAL)
+        // Koin is intentionally not started in this test class; override VpnController's lazy PersistentState.
+        VpnController.setPersistentStateForTest(mockk(relaxed = true))
     }
 
     @After
@@ -69,6 +71,7 @@ class QuickSettingsTileHelperTest {
         unmockkObject(Utilities)
         unmockkObject(QuickSettingsTileHelper)
         VpnController.onVpnDestroyed()
+        VpnController.setPersistentStateForTest(null)
         if (GlobalContext.getOrNull() != null) {
             stopKoin()
         }

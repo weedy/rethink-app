@@ -56,6 +56,7 @@ import org.koin.dsl.module
 import org.koin.test.KoinTest
 import org.robolectric.RobolectricTestRunner
 import java.io.File
+import java.nio.file.Files
 import com.celzero.bravedns.wireguard.Config as WgConfig
 import org.robolectric.annotation.Config as RobolectricConfig
 
@@ -71,6 +72,7 @@ class WireguardManagerTest : KoinTest {
 
     private lateinit var mockDb: WgConfigFilesRepository
     private lateinit var mockContext: Context
+    private lateinit var tempFilesDir: File
     private lateinit var mockAppConfig: AppConfig
     private lateinit var mockWgConfig: WgConfig
     private lateinit var mockWgInterface: WgInterface
@@ -90,8 +92,10 @@ class WireguardManagerTest : KoinTest {
         mockPeer = mockk(relaxed = true)
         mockPersistentState = mockk(relaxed = true)
 
-        // Setup essential Context behavior without creating File mock
+        // Setup essential Context behavior with a real temporary filesDir and without creating File mocks for it
+        tempFilesDir = Files.createTempDirectory("wg-manager-test-").toFile()
         every { mockContext.applicationContext } returns mockContext
+        every { mockContext.filesDir } returns tempFilesDir
         every { mockContext.getDir(any(), any()) } answers {
             // Return a simple relaxed File mock without storing it
             mockk<File>(relaxed = true) {
@@ -137,6 +141,9 @@ class WireguardManagerTest : KoinTest {
         Dispatchers.resetMain()
         stopKoin()
         unmockkAll()
+        if (::tempFilesDir.isInitialized) {
+            tempFilesDir.deleteRecursively()
+        }
         println("✅ tearDown completed successfully")
     }
 
