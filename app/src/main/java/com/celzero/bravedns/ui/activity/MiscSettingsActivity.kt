@@ -1407,6 +1407,7 @@ class MiscSettingsActivity : BaseActivity(), PcapFilesBottomSheet.PcapModeSelect
             try {
                 val uri =
                     withContext(Dispatchers.IO) {
+                        if (!file.isFile) throw IOException("Archive no longer exists: ${file.name}")
                         FlightRecorder.resolveShareableUri(this@MiscSettingsActivity, file)
                     }
                 if (isFinishing || isDestroyed) return@launch
@@ -1445,6 +1446,7 @@ class MiscSettingsActivity : BaseActivity(), PcapFilesBottomSheet.PcapModeSelect
             try {
                 val uri =
                     withContext(Dispatchers.IO) {
+                        if (!file.isFile) throw IOException("Archive no longer exists: ${file.name}")
                         FlightRecorder.resolveShareableUri(this@MiscSettingsActivity, file)
                     }
                 if (isFinishing || isDestroyed) return@launch

@@ -218,13 +218,12 @@ object FlightRecorder {
     }
 
     /**
-     * Resolves a shareable [Uri] for [file] via [FileProvider].
+     * Resolves a shareable [Uri] for [file] via [FileProvider] by unconditionally staging a copy
+     * into `cacheDir/flightrec_share/`.
      *
-     * Archives stored under `externalMediaDirs` may lie outside `file_provider_paths.xml`,
-     * causing [FileProvider.getUriForFile] to throw [IllegalArgumentException]. On that fallback,
-     * this atomically copies [file] into `cacheDir/flightrec_share/` (preserving recently shared
-     * sibling archives so concurrent share intents remain readable), prunes only stale copies, and
-     * returns the [FileProvider] URI for the copied file.
+     * Staging decouples active share/view intents from rolling archive pruning (which only deletes
+     * files in the archive directory) and avoids `FileProvider` root errors on `externalMediaDirs`.
+     * Existing sibling share copies remain readable while stale/overflow copies are pruned.
      */
     fun resolveShareableUri(context: Context, file: File): Uri =
         resolveShareableUri(context, file) { ctx, target ->
@@ -245,13 +244,13 @@ object FlightRecorder {
         uriProvider: (Context, File) -> Uri,
         fileCopier: (File, File) -> Unit
     ): Uri {
-        return try {
-            uriProvider(context, file)
-        } catch (_: IllegalArgumentException) {
-            val shareDir = File(context.cacheDir, SHARE_CACHE_DIR_NAME)
-            val copyTarget = copyToShareCache(file, shareDir, fileCopier)
-            uriProvider(context, copyTarget)
+        // Fail fast before touching the share cache when the archive was deleted or rotated away.
+        if (!file.isFile) {
+            throw IOException("Archive no longer exists: ${file.name}")
         }
+        val shareDir = File(context.cacheDir, SHARE_CACHE_DIR_NAME)
+        val copyTarget = copyToShareCache(file, shareDir, fileCopier)
+        return uriProvider(context, copyTarget)
     }
 
     /**
@@ -283,6 +282,9 @@ object FlightRecorder {
             val copyTarget = File(shareDir, source.name)
             if (copyTarget.canonicalFile.parentFile != shareDirCanonical) {
                 throw IOException("Invalid share cache target name: ${source.name}")
+            }
+            if (!source.isFile) {
+                throw IOException("Archive no longer exists: ${source.name}")
             }
 
             pruneShareCacheLocked(
@@ -1190,9 +1192,7 @@ internal class FlightRecorderEngine(
             val size = file.length()
             if (file.delete()) {
                 totalBytes -= size
-                shareCacheDirProvider()?.let {
-                    FlightRecorder.deleteCachedShareCopy(it, file.name)
-                }
+                // Leave staged share-cache copies intact so in-flight share/view intents stay readable.
             }
         }
     }

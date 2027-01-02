@@ -37,6 +37,7 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
+import io.mockk.verifyOrder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -431,7 +432,7 @@ class FlightRecorderTest {
     }
 
     @Test
-    fun `resolveShareableUri falls back to cache and prunes stale`() {
+    fun `resolveShareableUri always stages in cache and prunes stale`() {
         val context = mockk<Context>(relaxed = true)
         val cacheDir = File(tempDir, "cache").apply { mkdirs() }
         every { context.cacheDir } returns cacheDir
@@ -452,19 +453,27 @@ class FlightRecorderTest {
         val result =
             FlightRecorder.resolveShareableUri(context, sourceFile) { _, target ->
                 requestedFiles.add(target)
-                if (target == sourceFile) {
-                    throw IllegalArgumentException("Failed to find configured root")
-                }
                 expectedUri
             }
 
         assertEquals(expectedUri, result)
-        assertEquals(2, requestedFiles.size)
         val copiedFile = File(shareDir, sourceFile.name)
-        assertEquals(copiedFile, requestedFiles[1])
+        assertEquals(listOf(copiedFile), requestedFiles)
         assertTrue(copiedFile.exists())
         assertEquals("fresh-archive-bytes", copiedFile.readText())
         assertFalse(expiredCopy.exists())
+
+        val missingFile = File(tempDir, "flightrec_20261225_120099_manual.zip")
+        var missingThrew = false
+        try {
+            FlightRecorder.resolveShareableUri(context, missingFile) { _, _ ->
+                throw AssertionError("uriProvider must not be called for a missing archive")
+            }
+        } catch (_: IOException) {
+            missingThrew = true
+        }
+        assertTrue("Expected IOException for missing archive", missingThrew)
+        assertFalse(File(shareDir, missingFile.name).exists())
     }
 
     @Test
@@ -484,15 +493,16 @@ class FlightRecorderTest {
             }
         val uriA = mockk<android.net.Uri>()
         val uriB = mockk<android.net.Uri>()
+        val requestedFiles = mutableListOf<File>()
 
         val resA =
             FlightRecorder.resolveShareableUri(context, archiveA) { _, target ->
-                if (target == archiveA) throw IllegalArgumentException("unconfigured root")
+                requestedFiles.add(target)
                 uriA
             }
         val resB =
             FlightRecorder.resolveShareableUri(context, archiveB) { _, target ->
-                if (target == archiveB) throw IllegalArgumentException("unconfigured root")
+                requestedFiles.add(target)
                 uriB
             }
 
@@ -500,6 +510,7 @@ class FlightRecorderTest {
         assertEquals(uriB, resB)
         val copyA = File(shareDir, archiveA.name)
         val copyB = File(shareDir, archiveB.name)
+        assertEquals(listOf(copyA, copyB), requestedFiles)
         assertTrue("Archive A share copy must remain live", copyA.exists())
         assertTrue("Archive B share copy must exist", copyB.exists())
         assertEquals("archive-a-bytes", copyA.readText())
@@ -845,7 +856,14 @@ class FlightRecorderTest {
             every { errorStream } returns err
         }
         FlightRecorder.destroyProcessApi26(proc, waitSecs = 1L)
-        verify { proc.destroy(); proc.destroyForcibly(); out.close(); input.close(); err.close() }
+        verify(exactly = 2) { proc.waitFor(1L, TimeUnit.SECONDS) }
+        verifyOrder {
+            proc.destroy()
+            proc.waitFor(1L, TimeUnit.SECONDS)
+            proc.destroyForcibly()
+            proc.waitFor(1L, TimeUnit.SECONDS)
+        }
+        verify { out.close(); input.close(); err.close() }
 
         val started = CountDownLatch(1)
         val interrupted = CountDownLatch(1)
@@ -1207,6 +1225,6 @@ class FlightRecorderTest {
         )
         assertNotNull(engine.captureInternal(TriggerReason.MANUAL, detail = "evict"))
         assertFalse(oldZip.exists())
-        assertFalse("Pruned archive share copy must be evicted", oldCached.exists())
+        assertTrue("Pruned archive share copy must remain readable", oldCached.exists())
     }
 }
