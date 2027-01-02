@@ -258,10 +258,13 @@ class GoVpnAdapter : KoinComponent {
         setExperimentalWireGuardSettings(recreateActiveWgProxies = false)
         setFloodWgMode()
         enableWgSearchDomains()
+        // Register enabled WireGuard proxies before slow blocklist (setRDNS) and DNS
+        // transport setup (addTransport) so early tunnel flows and DNS cert lookups
+        // do not stall waiting for missing WG proxies during startup (M33.3).
+        setWireguardTunnelModeIfNeeded()
         setRDNS(fromInit = true)
         setPlusStrategy()
         addTransport(cause)
-        setWireguardTunnelModeIfNeeded()
         setCustomProxy(opts.tunProxyMode)
         setPcapMode(appConfig.getPcapFilePath())
         setDnsAlg(cause)
