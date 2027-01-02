@@ -421,4 +421,240 @@ class NetworkLifecycleObserverTest {
         val expected = setOf("NETWORK_ADDED", "NETWORK_LOST", "CAPABILITY_CHANGE", "LINK_PROPERTY_CHANGE")
         assertEquals(expected, values)
     }
+
+    private class FakeRetryScheduler : NetworkLifecycleObserver.RetryScheduler {
+        val scheduled = mutableListOf<Pair<Long, Runnable>>()
+        val cancelled = mutableListOf<Runnable>()
+
+        override fun schedule(delayMs: Long, task: Runnable) {
+            scheduled.add(delayMs to task)
+        }
+
+        override fun cancel(task: Runnable) {
+            cancelled.add(task)
+            scheduled.removeAll { it.second === task }
+        }
+
+        fun runNext(): Long? {
+            if (scheduled.isEmpty()) return null
+            val (delay, task) = scheduled.removeAt(0)
+            task.run()
+            return delay
+        }
+    }
+
+    @Test
+    fun `start retries transiently failing cellular registration with backoff and succeeds`() {
+        val scheduler = FakeRetryScheduler()
+        var nowMs = 1_000L
+        val delays = longArrayOf(500L, 1_000L, 2_000L)
+        val observer = NetworkLifecycleObserver(
+            context = context,
+            listener = listener,
+            retryScheduler = scheduler,
+            clockMs = { nowMs },
+            retryDelaysMs = delays,
+            maxRetryWindowMs = 10_000L
+        )
+        var attempts = 0
+        val captured = mutableListOf<ConnectivityManager.NetworkCallback>()
+        every {
+            cm.registerNetworkCallback(any<NetworkRequest>(), any<ConnectivityManager.NetworkCallback>())
+        } answers {
+            attempts++
+            // First two cellular attempts fail (calls 2 and 4); third succeeds (calls 5 and 6).
+            if (attempts == 2 || attempts == 4) {
+                throw SecurityException("transient binder failure")
+            }
+            captured.add(secondArg())
+        }
+
+        assertFalse(observer.start())
+        assertEquals(1, scheduler.scheduled.size)
+        assertEquals(500L, scheduler.scheduled[0].first)
+        // WiFi registered during attempt 1 was rolled back.
+        verify(exactly = 1) { cm.unregisterNetworkCallback(captured[0]) }
+
+        nowMs += 500L
+        assertEquals(500L, scheduler.runNext())
+        assertEquals(1, scheduler.scheduled.size)
+        assertEquals(1_000L, scheduler.scheduled[0].first)
+        // WiFi registered during attempt 2 was rolled back.
+        verify(exactly = 1) { cm.unregisterNetworkCallback(captured[1]) }
+
+        nowMs += 1_000L
+        assertEquals(1_000L, scheduler.runNext())
+        assertTrue(scheduler.scheduled.isEmpty())
+
+        val net = mockNetwork(201L)
+        captured.last().onAvailable(net)
+        verify(exactly = 1) {
+            listener.onNetworkEvent(net, NetworkLifecycleObserver.EventType.NETWORK_ADDED, null)
+        }
+    }
+
+    @Test
+    fun `start retries transiently failing wifi registration while keeping cellular active`() {
+        val scheduler = FakeRetryScheduler()
+        var nowMs = 5_000L
+        val observer = NetworkLifecycleObserver(
+            context = context,
+            listener = listener,
+            retryScheduler = scheduler,
+            clockMs = { nowMs },
+            retryDelaysMs = longArrayOf(500L, 1_000L),
+            maxRetryWindowMs = 10_000L
+        )
+        var callCount = 0
+        val registered = mutableListOf<ConnectivityManager.NetworkCallback>()
+        every {
+            cm.registerNetworkCallback(any<NetworkRequest>(), any<ConnectivityManager.NetworkCallback>())
+        } answers {
+            callCount++
+            if (callCount == 1) {
+                throw SecurityException("wifi transient error")
+            }
+            registered.add(secondArg())
+        }
+
+        assertTrue(observer.start())
+        assertEquals(1, registered.size) // cellular only
+        assertEquals(1, scheduler.scheduled.size)
+        assertEquals(500L, scheduler.scheduled[0].first)
+
+        nowMs += 500L
+        scheduler.runNext()
+        assertTrue(scheduler.scheduled.isEmpty())
+        assertEquals(2, registered.size) // cellular + retried wifi
+        verify(exactly = 0) { cm.unregisterNetworkCallback(any<ConnectivityManager.NetworkCallback>()) }
+
+        val wifiNet = mockNetwork(202L)
+        val cap = mockk<NetworkCapabilities>()
+        every { cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) } returns true
+        registered[1].onCapabilitiesChanged(wifiNet, cap)
+        verify(exactly = 1) {
+            listener.onNetworkEvent(wifiNet, NetworkLifecycleObserver.EventType.CAPABILITY_CHANGE, null)
+        }
+    }
+
+    @Test
+    fun `start stops retrying after max attempts are exhausted`() {
+        val scheduler = FakeRetryScheduler()
+        var nowMs = 100L
+        val observer = NetworkLifecycleObserver(
+            context = context,
+            listener = listener,
+            retryScheduler = scheduler,
+            clockMs = { nowMs },
+            retryDelaysMs = longArrayOf(500L, 1_000L),
+            maxRetryWindowMs = 30_000L
+        )
+        every {
+            cm.registerNetworkCallback(any<NetworkRequest>(), any<ConnectivityManager.NetworkCallback>())
+        } throws SecurityException("persistent failure")
+
+        assertFalse(observer.start())
+        assertEquals(1, scheduler.scheduled.size)
+
+        nowMs += 500L
+        assertEquals(500L, scheduler.runNext())
+        assertEquals(1, scheduler.scheduled.size)
+        assertEquals(1_000L, scheduler.scheduled[0].first)
+
+        nowMs += 1_000L
+        assertEquals(1_000L, scheduler.runNext())
+        assertTrue(scheduler.scheduled.isEmpty())
+        // Initial attempt + 2 retries, each trying wifi then cellular.
+        verify(exactly = 6) {
+            cm.registerNetworkCallback(any<NetworkRequest>(), any<ConnectivityManager.NetworkCallback>())
+        }
+    }
+
+    @Test
+    fun `start stops retrying when monotonic retry window expires`() {
+        val scheduler = FakeRetryScheduler()
+        var nowMs = 1_000L
+        val observer = NetworkLifecycleObserver(
+            context = context,
+            listener = listener,
+            retryScheduler = scheduler,
+            clockMs = { nowMs },
+            retryDelaysMs = longArrayOf(500L, 1_000L, 2_000L, 4_000L),
+            maxRetryWindowMs = 1_200L
+        )
+        every {
+            cm.registerNetworkCallback(any<NetworkRequest>(), any<ConnectivityManager.NetworkCallback>())
+        } throws SecurityException("persistent failure")
+
+        assertFalse(observer.start())
+        assertEquals(500L, scheduler.scheduled[0].first)
+
+        // Jump past the monotonic deadline before the retry fires.
+        nowMs = 2_500L
+        scheduler.runNext()
+        assertTrue(scheduler.scheduled.isEmpty())
+        // Only the initial attempt (wifi + cellular) should have executed.
+        verify(exactly = 2) {
+            cm.registerNetworkCallback(any<NetworkRequest>(), any<ConnectivityManager.NetworkCallback>())
+        }
+    }
+
+    @Test
+    fun `stop cancels pending retry and drops stale retry task`() {
+        val scheduler = FakeRetryScheduler()
+        var nowMs = 0L
+        val observer = NetworkLifecycleObserver(
+            context = context,
+            listener = listener,
+            retryScheduler = scheduler,
+            clockMs = { nowMs },
+            retryDelaysMs = longArrayOf(500L, 1_000L),
+            maxRetryWindowMs = 10_000L
+        )
+        every {
+            cm.registerNetworkCallback(any<NetworkRequest>(), any<ConnectivityManager.NetworkCallback>())
+        } throws SecurityException("transient failure")
+
+        assertFalse(observer.start())
+        assertEquals(1, scheduler.scheduled.size)
+        val staleTask = scheduler.scheduled[0].second
+
+        observer.stop()
+        assertTrue(scheduler.scheduled.isEmpty())
+        assertEquals(1, scheduler.cancelled.size)
+
+        // Even if the cancelled task was already in flight, it must not re-register.
+        nowMs = 500L
+        staleTask.run()
+        verify(exactly = 2) {
+            cm.registerNetworkCallback(any<NetworkRequest>(), any<ConnectivityManager.NetworkCallback>())
+        }
+    }
+
+    @Test
+    fun `start resets retry budget after stop`() {
+        val scheduler = FakeRetryScheduler()
+        var nowMs = 0L
+        val observer = NetworkLifecycleObserver(
+            context = context,
+            listener = listener,
+            retryScheduler = scheduler,
+            clockMs = { nowMs },
+            retryDelaysMs = longArrayOf(500L),
+            maxRetryWindowMs = 10_000L
+        )
+        every {
+            cm.registerNetworkCallback(any<NetworkRequest>(), any<ConnectivityManager.NetworkCallback>())
+        } throws SecurityException("transient failure")
+
+        assertFalse(observer.start())
+        nowMs = 500L
+        scheduler.runNext()
+        assertTrue(scheduler.scheduled.isEmpty()) // exhausted
+
+        observer.stop()
+        assertFalse(observer.start())
+        assertEquals(1, scheduler.scheduled.size)
+        assertEquals(500L, scheduler.scheduled[0].first)
+    }
 }
