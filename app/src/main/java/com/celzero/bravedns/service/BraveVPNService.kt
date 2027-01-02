@@ -2405,13 +2405,20 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
                     startOrbotAsyncIfNeeded()
 
                     val isNewVpn = connectionMonitor.onVpnStart(this@BraveVPNService)
+                    if (vpnStopRequested.get()) {
+                        Logger.i(
+                            LOG_TAG_VPN,
+                            "skipping networkLifecycleObserver start because service stop is pending"
+                        )
+                        return@launch
+                    }
 
                     // observe raw network lifecycle events independently of ConnectionMonitor
                     val observerStarted = networkLifecycleObserver.start()
                     if (!observerStarted) {
                         Logger.w(
                             LOG_TAG_VPN,
-                            "networkLifecycleObserver.start() failed; raw lifecycle events will not be tracked"
+                            "networkLifecycleObserver.start() failed; internal bounded retry scheduled"
                         )
                     }
 
@@ -3924,7 +3931,21 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
                     Logger.d(LOG_TAG_VPN, "vpn-adapter created with ifaddr: $ifaceAddresses, protos: $protos")
                     lastAdapterAction = "createAdapter"
                     io("tunInit") {
+                        if (vpnStopRequested.get()) {
+                            Logger.i(
+                                LOG_TAG_VPN,
+                                "skipping tunInit ($why) because service stop is pending"
+                            )
+                            return@io
+                        }
                         vpnAdapter?.initResolverProxiesPcap(opts, cause = why)
+                        if (vpnStopRequested.get()) {
+                            Logger.i(
+                                LOG_TAG_VPN,
+                                "skipping system dns init ($why) because service stop is pending"
+                            )
+                            return@io
+                        }
                         setNetworkAndDefaultDnsIfNeeded(forceUpdate = true, cause = "createAdapter:$why")
                         resetBootstrapDnsHealthMonitor(dismissNotification = true)
                     }

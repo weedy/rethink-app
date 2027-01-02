@@ -2389,6 +2389,57 @@ class GoVpnAdapterTest : KoinTest {
         verify(exactly = 0) { adapter["removeResolver"](ProxyManager.ID_WG_BASE + "7") }
         GlobalProxyHandler.stop()
     }
+
+    @Test
+    fun `initResolverProxiesPcap registers wireguard proxies before setRDNS and addTransport`() =
+        runTest {
+            val tunnel = mockk<Tunnel>(relaxed = true)
+            every { tunnel.isConnected } returns true
+
+            val adapter = spyk(newAdapter(tunnel), recordPrivateCalls = true)
+            val order = mutableListOf<String>()
+
+            coEvery { adapter.setExperimentalWireGuardSettings(any(), any()) } coAnswers {
+                order.add("expWg:${secondArg<Boolean>()}")
+            }
+            coEvery { adapter.setFloodWgMode() } coAnswers {
+                order.add("floodWg")
+            }
+            coEvery { adapter.enableWgSearchDomains() } coAnswers {
+                order.add("wgSearch")
+            }
+            coEvery { adapter.setWireguardTunnelModeIfNeeded() } coAnswers {
+                order.add("wg")
+            }
+            coEvery { adapter.setRDNS(any()) } coAnswers {
+                order.add("rdns")
+            }
+            coEvery { adapter.setPlusStrategy() } just Runs
+            coEvery { adapter.addTransport(any()) } coAnswers {
+                order.add("transport")
+            }
+            coEvery { adapter.setCustomProxy(any()) } coAnswers {
+                order.add("customProxy")
+            }
+            coEvery { adapter.setPcapMode(any()) } just Runs
+            coEvery { adapter.setDnsAlg(any()) } just Runs
+            coEvery { adapter.notifyLoopback() } just Runs
+            coEvery { adapter.setDialStrategy(any(), any(), any(), any(), any()) } just Runs
+            coEvery { adapter.setTransparency(any()) } just Runs
+            coEvery { adapter.undelegatedDomains(any()) } just Runs
+            coEvery { adapter.setAutoDialsParallel(any()) } just Runs
+            coEvery { adapter.setAutoMode() } just Runs
+            coEvery { adapter.onLowMemory() } just Runs
+            coEvery { adapter.getDnsStatus(any()) } returns 0
+            coEvery { adapter.addMultipleDnsAsPlus(any()) } just Runs
+
+            adapter.initResolverProxiesPcap(tunnelOptions(), cause = "startVpn", logSummary = false)
+
+            assertEquals(
+                listOf("expWg:false", "floodWg", "wgSearch", "wg", "rdns", "transport", "customProxy"),
+                order
+            )
+        }
 }
 
 @Implements(Intra::class)
