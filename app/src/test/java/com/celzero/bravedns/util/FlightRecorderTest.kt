@@ -25,6 +25,9 @@ import com.celzero.bravedns.net.doh.Transaction
 import com.celzero.bravedns.service.BraveVPNService
 import com.celzero.bravedns.service.ConnectionMonitor
 import com.celzero.bravedns.service.VpnController
+import com.celzero.bravedns.shadows.ShadowBackend
+import com.celzero.bravedns.shadows.ShadowDNSSummary
+import com.celzero.bravedns.shadows.ShadowGoSeq
 import com.celzero.bravedns.tunnel.TunDnsManager
 import com.celzero.bravedns.util.FlightRecorder.TriggerReason
 import com.celzero.firestack.backend.Backend
@@ -65,7 +68,10 @@ import java.util.zip.ZipFile
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [30])
+@Config(
+    sdk = [30],
+    shadows = [ShadowBackend::class, ShadowDNSSummary::class, ShadowGoSeq::class]
+)
 class FlightRecorderTest {
 
     private lateinit var tempDir: File
