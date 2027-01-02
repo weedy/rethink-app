@@ -2268,12 +2268,16 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         // Drop queued auto-start intents invalidated by a subsequent blocking stop (e.g. "bkup",
         // "revoked", or "local-network-permission-denied") before touching persistentState or
         // awaiting a database refresh.
+        val hasAutoStartClaim = intent?.hasExtra(EXTRA_AUTO_START_GENERATION) == true
+        val claimGen =
+            if (hasAutoStartClaim) {
+                intent.getLongExtra(EXTRA_AUTO_START_GENERATION, 0L)
+            } else {
+                0L
+            }
         if (
-            intent?.hasExtra(EXTRA_AUTO_START_GENERATION) == true &&
-                !VpnAutoRestartManager.isAutoStartClaimValid(
-                    persistentState,
-                    intent.getLongExtra(EXTRA_AUTO_START_GENERATION, 0L)
-                )
+            hasAutoStartClaim &&
+                !VpnAutoRestartManager.isAutoStartClaimValid(persistentState, claimGen)
         ) {
             Logger.i(
                 LOG_TAG_VPN,
@@ -2360,13 +2364,42 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         }
 
         // A fresh onStartCommand cancels any pending stop state on a reused Service instance.
-        val gen = startGeneration.incrementAndGet()
         val hadPendingStop = vpnStopRequested.getAndSet(false)
+        // Dekker ordering against stop writers:
+        // VpnController.stop()/stopAwait() (via prepareStop) and onRevoke() advance the persisted
+        // generation under scheduleLock (synchronous commit) strictly BEFORE setting
+        // vpnStopRequested = true. Clearing vpnStopRequested FIRST and then re-validating claimGen
+        // ensures a racing blocking stop cannot be wiped silently. Restoring hadPendingStop and
+        // returning before startGeneration.incrementAndGet() also preserves the racing stop's
+        // teardown generation check (stopGen == startGeneration).
+        if (
+            hasAutoStartClaim &&
+                !VpnAutoRestartManager.isAutoStartClaimValid(persistentState, claimGen)
+        ) {
+            if (hadPendingStop) {
+                vpnStopRequested.set(true)
+            }
+            Logger.i(
+                LOG_TAG_VPN,
+                "onStartCommand: dropping stale auto-start claim after clearing stop flag " +
+                    "(startId=$startId, hadPendingStop=$hadPendingStop)"
+            )
+            if (hasTunnel() || isStartCommandInProgress()) {
+                return START_STICKY
+            }
+            if (isForegroundPromoted.get()) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                isForegroundPromoted.set(false)
+            }
+            return if (stopSelfResult(latestStartId)) START_NOT_STICKY else START_STICKY
+        }
+
+        val gen = startGeneration.incrementAndGet()
         val expectedAutoRestartGen =
             when {
                 // executeAutoRestart already consumed the schedule, notification, and fallback
                 // token while keeping claimGen valid.
-                intent?.hasExtra(EXTRA_AUTO_START_GENERATION) == true ->
+                hasAutoStartClaim ->
                     VpnAutoRestartManager.NO_EXPECTED_GENERATION
                 intent?.hasExtra(EXTRA_SERVICE_START_EXPECTED_GEN) == true ->
                     intent.getLongExtra(

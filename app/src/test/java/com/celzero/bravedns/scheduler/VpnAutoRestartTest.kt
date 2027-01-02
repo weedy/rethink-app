@@ -2041,4 +2041,155 @@ class VpnAutoRestartTest {
         assertEquals(activeGen, VpnAutoRestartManager.activeScheduledGeneration(persistentState))
         verify(exactly = 0) { fragment invokeNoArgs "prepareAndStartVpn" }
     }
+
+    @Test
+    fun `46 - auto-start re-validates claim after stop flag`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        persistentState.setVpnEnabled(false)
+        VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val claimGen = VpnAutoRestartManager.currentGeneration(persistentState)
+        assertTrue(VpnAutoRestartManager.isAutoStartClaimValid(persistentState, claimGen))
+
+        val latestStartIdField =
+            BraveVPNService::class.java.getDeclaredField("latestStartId").apply {
+                isAccessible = true
+            }
+        val vpnStopRequestedField =
+            BraveVPNService::class.java.getDeclaredField("vpnStopRequested").apply {
+                isAccessible = true
+            }
+        val startGenField =
+            BraveVPNService::class.java.getDeclaredField("startGeneration").apply {
+                isAccessible = true
+            }
+        val fgPromotedField =
+            BraveVPNService::class.java.getDeclaredField("isForegroundPromoted").apply {
+                isAccessible = true
+            }
+        val activeStartJobField =
+            BraveVPNService::class.java.getDeclaredField("activeStartJob").apply {
+                isAccessible = true
+            }
+        val notifMgrField =
+            BraveVPNService::class.java.getDeclaredField("notificationManager").apply {
+                isAccessible = true
+            }
+
+        val nm =
+            RuntimeEnvironment.getApplication()
+                .getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val raw = Robolectric.buildService(BraveVPNService::class.java).get()
+        notifMgrField.set(raw, nm)
+        val stopFlag = vpnStopRequestedField.get(raw) as AtomicBoolean
+        val startGen = startGenField.get(raw) as AtomicLong
+        val fgPromoted = fgPromotedField.get(raw) as AtomicBoolean
+        @Suppress("UNCHECKED_CAST")
+        val activeStartJob = activeStartJobField.get(raw) as AtomicReference<Job?>
+        val genBefore = startGen.get()
+
+        // Simulate a concurrent blocking stop (gen bump -> vpnStopRequested=true) landing
+        // after the initial claim check and before getAndSet(false).
+        val svc = spyk(raw, recordPrivateCalls = true)
+        every { svc invoke "updateNotificationBuilder" withArguments listOf(any<Boolean>()) } answers {
+            VpnAutoRestartManager.scheduleOnUserStop(
+                context,
+                persistentState,
+                reason = "bkup",
+                userInitiated = true
+            )
+            stopFlag.set(true)
+            Notification()
+        }
+
+        val autoStartIntent =
+            Intent(svc, BraveVPNService::class.java).apply {
+                putExtra(BraveVPNService.EXTRA_AUTO_START_GENERATION, claimGen)
+            }
+
+        assertEquals(Service.START_NOT_STICKY, svc.onStartCommand(autoStartIntent, 0, 201))
+        assertEquals(201, latestStartIdField.getInt(svc))
+        assertTrue("Pending stop flag must be restored", stopFlag.get())
+        assertEquals("startGeneration must not advance on rejected claim", genBefore, startGen.get())
+        assertFalse("Foreground flag must be cleared on stop", fgPromoted.get())
+        assertTrue(shadowOf(svc).isStoppedBySelf)
+        assertFalse("setVpnEnabled(true) must be skipped", persistentState.getVpnEnabled())
+        assertEquals(null, activeStartJob.get())
+    }
+
+    @Test
+    fun `47 - auto-start race keeps sticky when start active`() {
+        persistentState.vpnAutoRestartMinutes = 60
+        persistentState.setVpnEnabled(false)
+        VpnAutoRestartManager.schedule(context, persistentState, 60)
+        val claimGen = VpnAutoRestartManager.currentGeneration(persistentState)
+
+        val latestStartIdField =
+            BraveVPNService::class.java.getDeclaredField("latestStartId").apply {
+                isAccessible = true
+            }
+        val vpnStopRequestedField =
+            BraveVPNService::class.java.getDeclaredField("vpnStopRequested").apply {
+                isAccessible = true
+            }
+        val startGenField =
+            BraveVPNService::class.java.getDeclaredField("startGeneration").apply {
+                isAccessible = true
+            }
+        val fgPromotedField =
+            BraveVPNService::class.java.getDeclaredField("isForegroundPromoted").apply {
+                isAccessible = true
+            }
+        val activeStartJobField =
+            BraveVPNService::class.java.getDeclaredField("activeStartJob").apply {
+                isAccessible = true
+            }
+        val notifMgrField =
+            BraveVPNService::class.java.getDeclaredField("notificationManager").apply {
+                isAccessible = true
+            }
+
+        val nm =
+            RuntimeEnvironment.getApplication()
+                .getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val raw = Robolectric.buildService(BraveVPNService::class.java).get()
+        notifMgrField.set(raw, nm)
+        val stopFlag = vpnStopRequestedField.get(raw) as AtomicBoolean
+        val startGen = startGenField.get(raw) as AtomicLong
+        val fgPromoted = fgPromotedField.get(raw) as AtomicBoolean
+        val genBefore = startGen.get()
+        val inFlightJob = CompletableDeferred<Unit>()
+        @Suppress("UNCHECKED_CAST")
+        (activeStartJobField.get(raw) as AtomicReference<Job?>).set(inFlightJob)
+
+        val svc = spyk(raw, recordPrivateCalls = true)
+        every { svc invoke "updateNotificationBuilder" withArguments listOf(any<Boolean>()) } answers {
+            VpnAutoRestartManager.scheduleOnUserStop(
+                context,
+                persistentState,
+                reason = "revoked",
+                userInitiated = true
+            )
+            stopFlag.set(true)
+            Notification()
+        }
+
+        val autoStartIntent =
+            Intent(svc, BraveVPNService::class.java).apply {
+                putExtra(BraveVPNService.EXTRA_AUTO_START_GENERATION, claimGen)
+            }
+
+        try {
+            assertEquals(Service.START_STICKY, svc.onStartCommand(autoStartIntent, 0, 202))
+            assertEquals(202, latestStartIdField.getInt(svc))
+            assertTrue("Pending stop flag must be restored", stopFlag.get())
+            assertEquals(genBefore, startGen.get())
+            assertTrue("Foreground flag must stay set while start job is active", fgPromoted.get())
+            assertFalse(shadowOf(svc).isStoppedBySelf)
+            assertFalse(persistentState.getVpnEnabled())
+        } finally {
+            inFlightJob.cancel()
+        }
+    }
 }
