@@ -24,6 +24,7 @@ import com.celzero.bravedns.R
 import com.celzero.bravedns.data.AppConfig
 import com.celzero.bravedns.data.AppConnection
 import com.celzero.bravedns.data.DataUsageSummary
+import com.celzero.bravedns.download.AppDownloadManager
 import com.celzero.bravedns.service.AppUpdater
 import com.celzero.bravedns.service.BraveVPNService
 import com.celzero.bravedns.service.EventLogger
@@ -40,6 +41,10 @@ import com.celzero.bravedns.util.Logger
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.viewmodel.SummaryStatisticsViewModel
 import io.mockk.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
@@ -67,6 +72,7 @@ abstract class SafeRootHostTest {
     protected lateinit var preferences: PersistentState
     protected lateinit var statistics: SummaryStatisticsViewModel
     protected lateinit var updater: AppUpdater
+    private var appScope: CoroutineScope? = null
     protected var themeId = Themes.LIGHT.id
     protected var timeCategory = SummaryStatisticsViewModel.TimeCategory.ONE_HOUR
     protected val calls = mutableListOf<String>()
@@ -89,6 +95,12 @@ abstract class SafeRootHostTest {
         val config = mockk<AppConfig>()
         val messages = mockk<InAppMessageProvider>()
         val eventLogger = mockk<EventLogger>()
+        // Relaxed mock avoids follow-on Koin/IO failures from HomeScreenActivity's startup auto-download coroutine.
+        val appDownloadManager = mockk<AppDownloadManager>(relaxed = true) {
+            coEvery { autoDownloadLocalBlocklistIfMissing() } returns AppDownloadManager.AutoDownloadResult.DEFERRED
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        appScope = scope
         every { preferences.theme } answers { themeId }
         every { preferences.theme = any() } answers { themeId = firstArg(); calls += "theme:$themeId" }
         every { preferences.firstTimeLaunch } returns false
@@ -124,6 +136,7 @@ abstract class SafeRootHostTest {
             single<Application> { ApplicationProvider.getApplicationContext() }
             single { preferences }; single { config }; single { statistics }
             single { updater }; single { messages }; single { eventLogger }
+            single { appDownloadManager }; single<CoroutineScope> { scope }
         }) }
         mockkObject(Logger)
         every { Logger.vv(any(), any()) } just Runs
@@ -176,6 +189,9 @@ abstract class SafeRootHostTest {
         try {
             if (closing != null && !closing.get().isDestroyed) closing.pause().stop().destroy()
         } finally {
+            // Cancel before unmocking Logger/stopping Koin so background startup jobs cannot race teardown.
+            appScope?.cancel()
+            appScope = null
             unmockkObject(VpnController, Logger)
             stopKoin()
         }
