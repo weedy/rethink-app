@@ -3735,6 +3735,9 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
                     LOG_TAG_VPN,
                     "---------------------------RESTART-INIT----------------------------"
                 )
+                // Start the restart grace window before rebuilding the adapter so transient
+                // DNS errors (e.g., DNSCrypt cert fetch) during bring-up are suppressed.
+                VpnController.markVpnRestarted()
                 val nws = Networks(underlyingNetworks, overlayNetworks)
                 val mtu = if (persistentState.useMaxMtu && !persistentState.routeRethinkInRethink) {
                     MAX_MTU
@@ -3843,6 +3846,8 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
                     LOG_TAG_VPN,
                     "---------------------------RESTART-OK----------------------------"
                 )
+                // Refresh once the new tunnel is live so the full grace window applies post-restart.
+                VpnController.markVpnRestarted()
                 val policyName = VpnBuilderPolicy.fromOrdinalOrDefault(persistentState.vpnBuilderPolicy).vpnAdapterBehaviour.name
                 val lockdown = underlyingNetworks?.vpnLockdown ?: isLockdown()
                 val durationMs = elapsedRealtime() - restartStartMs

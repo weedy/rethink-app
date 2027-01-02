@@ -21,8 +21,14 @@ import android.net.IpPrefix
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import com.celzero.bravedns.net.doh.Transaction
+import com.celzero.bravedns.service.BraveVPNService
 import com.celzero.bravedns.service.ConnectionMonitor
+import com.celzero.bravedns.service.VpnController
+import com.celzero.bravedns.tunnel.TunDnsManager
 import com.celzero.bravedns.util.FlightRecorder.TriggerReason
+import com.celzero.firestack.backend.Backend
+import com.celzero.firestack.backend.DNSSummary
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
@@ -46,10 +52,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.nio.file.Files
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -127,7 +135,7 @@ class FlightRecorderTest {
         engine.snapshot(TriggerReason.NET_CHANGE, delayMs = 0L, detail = "disabled")
         assertNull(engine.snapshotNow(TriggerReason.MANUAL, detail = "disabled"))
         repeat(20) {
-            engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 1, windowMs = 10_000L)
+            engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 1, windowMs = 10_000L)
         }
         advanceUntilIdle()
 
@@ -233,23 +241,23 @@ class FlightRecorderTest {
             )
 
         // 2 events inside window (threshold 3) -> no trigger.
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         now += 1_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         advanceUntilIdle()
         assertEquals(0, runnerCalls)
 
         // Advance past window expiry -> count resets to 1, still no trigger.
         now += 6_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         advanceUntilIdle()
         assertEquals(0, runnerCalls)
 
         // 2 more events inside the new window -> hits threshold 3 -> triggers once.
         now += 1_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         now += 1_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         advanceUntilIdle()
         assertEquals(1, runnerCalls)
     }
@@ -273,28 +281,28 @@ class FlightRecorderTest {
             )
 
         // Event 1 at t=1000, event 2 at t=5000.
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         now = 5_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         // Event 3 at t=7000 prunes t=1000 but retains t=5000 -> size=2, no trigger yet.
         now = 7_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         advanceUntilIdle()
         assertEquals(0, runnerCalls)
 
         // Event 4 at t=9000 retains t=5000, t=7000, t=9000 (all within 5000ms) -> triggers once.
         now = 9_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         advanceUntilIdle()
         assertEquals(1, runnerCalls)
 
         // Backward clock jump clears prior events before counting the new one.
         now = 12_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         now = 13_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         now = 11_000L
-        engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+        engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
         advanceUntilIdle()
         assertEquals(1, runnerCalls)
     }
@@ -672,7 +680,7 @@ class FlightRecorderTest {
 
             // Immediate auto snapshot and burst trigger must also be suppressed.
             engine.snapshot(TriggerReason.DATA_STALL, delayMs = 0L, detail = "suppressed")
-            engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 1, windowMs = 5_000L)
+            engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 1, windowMs = 5_000L)
             assertNull(engine.snapshotNow(TriggerReason.PROXY_ERR, detail = "suppressed_now"))
             advanceUntilIdle()
             assertEquals(0, runnerCalls)
@@ -869,13 +877,13 @@ class FlightRecorderTest {
             assertEquals(2, runnerCalls)
 
             // Burst window must also ignore wall-clock backward/forward jumps.
-            engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+            engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
             wallClock += 500_000L
             monoClock += 1_000L
-            engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+            engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
             wallClock -= 900_000L
             monoClock += 1_000L
-            engine.recordBurst(TriggerReason.RULE7_BURST, threshold = 3, windowMs = 5_000L)
+            engine.recordBurst(TriggerReason.DNS_ERR_BURST, threshold = 3, windowMs = 5_000L)
             advanceUntilIdle()
             assertEquals(3, runnerCalls)
 
@@ -962,4 +970,108 @@ class FlightRecorderTest {
             advanceUntilIdle()
             assertEquals(7, runnerCalls)
         }
+
+    @Test
+    fun `DNS_ERR_BURST triggers only on real DNS failure statuses`() {
+        assertEquals("dns_err_burst", TriggerReason.DNS_ERR_BURST.slug)
+
+        val triggeringStatuses =
+            listOf(
+                Transaction.Status.SEND_FAIL,
+                Transaction.Status.TRANSPORT_ERROR,
+                Transaction.Status.NO_RESPONSE,
+                Transaction.Status.BAD_RESPONSE,
+                Transaction.Status.INTERNAL_ERROR
+            )
+        for (status in triggeringStatuses) {
+            val summary = mockk<DNSSummary>(relaxed = true)
+            every { summary.id } returns Backend.Preferred
+            every { summary.status } returns status.id
+
+            var captured: List<Any>? = null
+            TunDnsManager.maybeRecordDnsErrorBurst(
+                summary = summary,
+                msSinceStartOrRestart = TunDnsManager.DNS_ERR_BURST_GRACE_MS
+            ) { reason, threshold, windowMs, delayMs, detail ->
+                captured = listOf(reason, threshold, windowMs, delayMs, detail)
+            }
+
+            assertEquals(
+                listOf(
+                    TriggerReason.DNS_ERR_BURST,
+                    10,
+                    30_000L,
+                    0L,
+                    "dns_err:${status.name}"
+                ),
+                captured
+            )
+        }
+
+        // COMPLETE (including NXDOMAIN rCode=3), START, BAD_QUERY, and CLIENT_ERROR must not trigger.
+        val ignoredCases =
+            listOf(
+                Triple(Backend.Preferred, Transaction.Status.COMPLETE.id, 0L),
+                Triple(Backend.Preferred, Transaction.Status.COMPLETE.id, 3L),
+                Triple(Backend.Preferred, Transaction.Status.START.id, 0L),
+                Triple(Backend.Preferred, Transaction.Status.BAD_QUERY.id, 0L),
+                Triple(Backend.Preferred, Transaction.Status.CLIENT_ERROR.id, 0L),
+                Triple(Backend.BlockAll, Transaction.Status.SEND_FAIL.id, 0L),
+                Triple(Backend.Block, Transaction.Status.TRANSPORT_ERROR.id, 0L)
+            )
+        for ((transportId, statusId, rCode) in ignoredCases) {
+            val summary = mockk<DNSSummary>(relaxed = true)
+            every { summary.id } returns transportId
+            every { summary.status } returns statusId
+            every { summary.rCode } returns rCode
+
+            var called = false
+            TunDnsManager.maybeRecordDnsErrorBurst(
+                summary = summary,
+                msSinceStartOrRestart = TunDnsManager.DNS_ERR_BURST_GRACE_MS
+            ) { _, _, _, _, _ ->
+                called = true
+            }
+            assertFalse("Expected ignored case ($transportId, $statusId, $rCode)", called)
+        }
+    }
+
+    @Test
+    fun `DNS_ERR_BURST enforces 15s startup and restart grace window`() {
+        val summary = mockk<DNSSummary>(relaxed = true)
+        every { summary.id } returns Backend.Preferred
+        every { summary.status } returns Transaction.Status.TRANSPORT_ERROR.id
+
+        var calls = 0
+        TunDnsManager.maybeRecordDnsErrorBurst(summary, msSinceStartOrRestart = 0L) { _, _, _, _, _ -> calls++ }
+        TunDnsManager.maybeRecordDnsErrorBurst(summary, msSinceStartOrRestart = 14_999L) { _, _, _, _, _ -> calls++ }
+        assertEquals(0, calls)
+
+        TunDnsManager.maybeRecordDnsErrorBurst(summary, msSinceStartOrRestart = 15_000L) { _, _, _, _, _ -> calls++ }
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `VpnController markVpnRestarted resets grace timer without resetting uptimeMs`() {
+        val service = mockk<BraveVPNService>(relaxed = true)
+        every { service.hasTunnel() } returns true
+        every { service.applicationContext } returns null
+
+        try {
+            VpnController.onVpnCreated(service)
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(20))
+            assertTrue(VpnController.uptimeMs() >= 20_000L)
+            assertTrue(VpnController.msSinceStartOrRestart() >= 20_000L)
+
+            VpnController.markVpnRestarted()
+            assertTrue(VpnController.uptimeMs() >= 20_000L)
+            assertTrue(VpnController.msSinceStartOrRestart() < 1_000L)
+
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(15))
+            assertTrue(VpnController.uptimeMs() >= 35_000L)
+            assertTrue(VpnController.msSinceStartOrRestart() >= 15_000L)
+        } finally {
+            VpnController.onVpnDestroyed()
+        }
+    }
 }

@@ -93,7 +93,7 @@ object FlightRecorder {
         VPN_RESTART("vpn_restart"),
         DATA_STALL("data_stall"),
         PROXY_ERR("proxy_err"),
-        RULE7_BURST("rule7_burst"),
+        DNS_ERR_BURST("dns_err_burst"),
         FLOW_ERR("flow_err"),
         MANUAL("manual")
     }

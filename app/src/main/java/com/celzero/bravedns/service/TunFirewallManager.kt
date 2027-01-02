@@ -375,15 +375,6 @@ object TunFirewallManager : KoinComponent {
             // not true in case of dns queries, skip this check
             if (!params.forUpstreamAnswer && dnsBypassed(params.connInfo.query)) {
                 logd("firewall($connId): dns bypassed, $uid")
-                if (BuildConfig.ENABLE_FLIGHT_RECORDER && !params.dryRun) {
-                    FlightRecorder.recordBurst(
-                        reason = FlightRecorder.TriggerReason.RULE7_BURST,
-                        threshold = 10,
-                        windowMs = 30_000L,
-                        delayMs = 0L,
-                        detail = "rule7"
-                    )
-                }
                 return FirewallRuleset.RULE7
             }
             logd("no firewall rule($connId), uid=${params.connInfo.uid}")
