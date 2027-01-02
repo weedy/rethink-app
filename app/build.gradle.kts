@@ -1,3 +1,4 @@
+import com.android.build.api.dsl.SigningConfig
 import com.android.build.api.variant.FilterConfiguration
 import org.gradle.api.provider.Property
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
@@ -128,6 +129,7 @@ val tvKsStorePassphrase: String? = System.getenv("TV_RELEASE_KS_STORE_PASSPHRASE
 val hasTvReleaseSigningConfig =
     listOf(tvKsAlias, tvKsPassphrase, tvKsFile, tvKsStorePassphrase)
         .all { value -> !value.isNullOrEmpty() }
+var tvReleaseSigningConfig: SigningConfig? = null
 
 android {
     compileSdk = libs.versions.android.compileSdk.get().toInt()
@@ -175,6 +177,14 @@ android {
             keyPassword = System.getenv("IZZYONDROID_KS_PASSWORD")
             storeFile = System.getenv("IZZYONDROID_KS_FILE")?.let { file(it) }
             storePassword = System.getenv("IZZYONDROID_KS_PASSWORD")
+        }
+        if (hasTvReleaseSigningConfig) {
+            tvReleaseSigningConfig = create("tvRelease") {
+                keyAlias = tvKsAlias
+                keyPassword = tvKsPassphrase
+                storeFile = file(requireNotNull(tvKsFile))
+                storePassword = tvKsStorePassphrase
+            }
         }
     }
 
@@ -248,12 +258,10 @@ android {
                 }
             }
             // build unsigned when signing keys are unavailable
-            signingConfig = if (isWebsiteDegoogled) {
-                signingConfigs.getByName("izzyondroid")
-                    .takeIf { !System.getenv("IZZYONDROID_KS_FILE").isNullOrEmpty() }
-            } else {
-                signingConfigs.getByName("config")
-                    .takeIf { keystorePropertiesFile.exists() && !keystoreProperties.getProperty("storeFile").isNullOrEmpty() }
+            if (isWebsiteDegoogled && !System.getenv("IZZYONDROID_KS_FILE").isNullOrEmpty()) {
+                signingConfig = signingConfigs.getByName("izzyondroid")
+            } else if (!isWebsiteDegoogled && keystorePropertiesFile.exists() && !keystoreProperties.getProperty("storeFile").isNullOrEmpty()) {
+                signingConfig = signingConfigs.getByName("config")
             }
             // IzzyOnDroid builds ship as com.celzero.bravedns.izzy
             if (isIzzyBuild) {
@@ -270,8 +278,9 @@ android {
             optimization {
                 enable = true // Enables code and resource optimizations (AGP 9.3 DSL).
             }
-            signingConfig = signingConfigs.getByName("alpha")
-                .takeIf { !System.getenv("ALPHA_KS_FILE").isNullOrEmpty() }
+            if (!System.getenv("ALPHA_KS_FILE").isNullOrEmpty()) {
+                signingConfig = signingConfigs.getByName("alpha")
+            }
             resValue("string", "app_name", "Rethink(α)")
         }
         register("releaseDebug") {
@@ -389,14 +398,8 @@ android {
         )
     }
 
-    if (hasTvReleaseSigningConfig) {
-        signingConfigs.create("tvRelease") {
-            keyAlias = tvKsAlias
-            keyPassword = tvKsPassphrase
-            storeFile = file(requireNotNull(tvKsFile))
-            storePassword = tvKsStorePassphrase
-        }
-        logger.warn("rethink-tv: TV_RELEASE_KS_* env vars detected; TV release variants will be signed with signingConfigs.tvRelease")
+    if (hasTvReleaseSigningConfig && tvReleaseSigningConfig != null) {
+        logger.warn("rethink-tv: TV_RELEASE_KS_* env vars detected; TV release variants will be signed with tvRelease")
     } else {
         logger.warn("rethink-tv: TV_RELEASE_KS_* env vars NOT set; using the configured release signing config")
     }
@@ -411,6 +414,7 @@ kotlin {
             "-Xwarning-level=SENSELESS_COMPARISON:disabled",
             // centralized M3 opt-in for the TV Compose UI
             "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
+            "-opt-in=androidx.compose.material3.ExperimentalMaterial3ExpressiveApi",
         )
     }
 }
@@ -424,8 +428,6 @@ tasks.withType<Test>().configureEach {
 }
 
 androidComponents {
-    val tvReleaseSigningConfig =
-        if (hasTvReleaseSigningConfig) android.signingConfigs.findByName("tvRelease") else null
     onVariants(selector().all()) { variant ->
         if (!deGoogled) {
             val isRelease = variant.buildType == "release"
@@ -461,8 +463,8 @@ androidComponents {
             variant.sources.kotlin?.addStaticSourceDirectory("src/tvBilling/java")
         }
         val isTvVariant = variant.productFlavors.any { it.second == "tv" }
-        if (isTvVariant && variant.buildType == "release" && tvReleaseSigningConfig != null) {
-            variant.signingConfig.setConfig(tvReleaseSigningConfig)
+        if (isTvVariant && variant.buildType == "release") {
+            tvReleaseSigningConfig?.let { variant.signingConfig.from(it) }
         }
         val tvVersionOffset = if (isTvVariant) 100_000_000 else 0
         variant.outputs.forEach { output ->

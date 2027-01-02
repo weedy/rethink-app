@@ -315,6 +315,28 @@ class HomeScreenActivity : BaseActivity() {
             }
         }
 
+        if (!isPostRestorePendingOrRestart()) {
+            // Use process-wide appScope so closing Home before the IO job starts
+            // does not cancel recovery mid-flight; state transitions cleanly in try/finally.
+            appScope.launch(Dispatchers.IO) {
+                tryRunStasisAutoDownload {
+                    if (
+                        BackupHelper.isBackupRestoreActive(applicationContext) ||
+                        BackupHelper.isRestoreDbSwapInProgress ||
+                        BackupHelper.isRestoreRestartPending
+                    ) {
+                        Logger.i(
+                            LOG_TAG_BACKUP_RESTORE,
+                            "deferring startup local blocklist auto-download while backup/restore is active"
+                        )
+                        AppDownloadManager.AutoDownloadResult.DEFERRED
+                    } else {
+                        appDownloadManager.autoDownloadLocalBlocklistIfMissing()
+                    }
+                }
+            }
+        }
+
         if (autoStartFromOnboarding && !isBackupRestore) {
             maybeAutoStartVpnAfterOnboarding(freshInstallSetupJob)
         }
